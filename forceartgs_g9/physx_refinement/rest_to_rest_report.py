@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-FIELDS = ("id", "method", "kind", "input_policy", "window", "model", "M", "c", "rho_scale", "mapping",
+FIELDS = ("id", "method", "kind", "input_policy", "window", "model", "M", "c", "Td", "rho_scale", "mapping",
           "physx_rmse", "physx_rmse_over_sigma", "q_sim_T_minus_qT", "v_sim_T", "abs_v_sim_T_over_sigma",
           "time_to_settle_s", "objective", "n_engine_rollouts", "runtime_s", "bound_status", "own_metric",
           "episode_sha256", "full_wrench_record_sha256", "config_sha256", "engine", "seeds")
@@ -24,7 +24,8 @@ def _g(d, *ks):
 def summary_rows(ep, analytics, pinn, px, info, hashes, cfg, legacy) -> list:
     common = dict(episode_sha256=ep.sha256(), full_wrench_record_sha256=hashes.get("full_wrench_record_sha256"),
                   config_sha256=_g(hashes, "files", "r2r_config", "sha256"),
-                  engine=_g(px, "engine", "pipeline"), model="inertia + viscous (gravity 0, Coulomb off, armature 0)",
+                  engine=_g(px, "engine", "pipeline"),
+                  model=_g(px, "engine", "model") or "inertia + viscous (gravity 0, Coulomb off, armature 0)",
                   window=f"[{ep.t0:.4g}, {ep.T:.4g}] s", input_policy="C1_FULL_UNMASKED")
     rows = []
     own = {"B1_ENDPOINT_R2R": f"endpoint status {analytics['endpoint'].get('status')}",
@@ -38,7 +39,7 @@ def summary_rows(ep, analytics, pinn, px, info, hashes, cfg, legacy) -> list:
         mp = row["mapping"]
         m = row.get("metrics") or {}
         rows.append(dict(common, id=lab.split("_")[0], method=lab, kind="frozen theta -> PhysX replay",
-                         M=mp.get("M"), c=mp.get("c"), rho_scale=_g(mp, "params", "rho_scale"),
+                         M=mp.get("M"), c=mp.get("c"), Td=0.0, rho_scale=_g(mp, "params", "rho_scale"),
                          mapping=mp.get("status") + (f" clip {mp.get('clip_log')}" if mp.get("clip_log") else ""),
                          physx_rmse=m.get("rmse"), physx_rmse_over_sigma=m.get("rmse_over_sigma"),
                          q_sim_T_minus_qT=m.get("q_sim_T_minus_qT"), v_sim_T=m.get("v_sim_T"),
@@ -49,7 +50,8 @@ def summary_rows(ep, analytics, pinn, px, info, hashes, cfg, legacy) -> list:
     for lab, f in px["fits"].items():
         m = f.get("metrics") or {}
         rows.append(dict(common, id=lab.split("_")[0], method=lab, kind="G10 PhysX fit (DE + local refine)",
-                         M=f.get("M"), c=f.get("c"), rho_scale=_g(f, "params", "rho_scale"), mapping=None,
+                         M=f.get("M"), c=f.get("c"), Td=f.get("Td", 0.0), rho_scale=_g(f, "params", "rho_scale"),
+                         mapping=None,
                          physx_rmse=m.get("rmse"), physx_rmse_over_sigma=m.get("rmse_over_sigma"),
                          q_sim_T_minus_qT=m.get("q_sim_T_minus_qT"), v_sim_T=m.get("v_sim_T"),
                          abs_v_sim_T_over_sigma=m.get("abs_v_sim_T_over_sigma"),
@@ -64,6 +66,7 @@ def summary_rows(ep, analytics, pinn, px, info, hashes, cfg, legacy) -> list:
                          "masked input / window; theta replayed on the C1 episode",
                          input_policy="C0_CONTACT_MASKED (fit) -> C1 replay",
                          window=f"fit [{c0['window']['t0']:.4g}, {c0['window']['t_end']:.4g}] s", M=c0["M"], c=c0["c"],
+                         Td=c0.get("Td", 0.0),
                          rho_scale=c0["params"]["rho_scale"], mapping=None, physx_rmse=m["rmse"],
                          physx_rmse_over_sigma=m["rmse_over_sigma"], q_sim_T_minus_qT=m["q_sim_T_minus_qT"],
                          v_sim_T=m["v_sim_T"], abs_v_sim_T_over_sigma=m["abs_v_sim_T_over_sigma"],
@@ -119,10 +122,11 @@ def write_summary(out, rows, ep, ev, analytics, pinn, px, sigma_vT, hist, status
          f"{_fmt(_g(ev, 'stationary_load', 'initial', 'mean_Q'))}), terminal "
          f"{_g(ev, 'stationary_load', 'terminal', 'status')} (mean Q {_fmt(_g(ev, 'stationary_load', 'terminal', 'mean_Q'))})",
          "", "## Main table (same episode, same model, same engine; PhysX replay or fit)", "",
-         "| id | method | M | c | rho | PhysX rmse | rmse/sigma | q_sim(T)-qT | v_sim(T) | settle [s] | rollouts | note |",
-         "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+         "| id | method | M | c | Td | rho | PhysX rmse | rmse/sigma | q_sim(T)-qT | v_sim(T) | settle [s] | rollouts | note |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["physx_rmse_over_sigma"] is None, r["physx_rmse_over_sigma"] or 0)):
-        L.append(f"| {r['id']} | {r['method']} | {_fmt(r['M'])} | {_fmt(r['c'])} | {_fmt(r['rho_scale'])} | "
+        L.append(f"| {r['id']} | {r['method']} | {_fmt(r['M'])} | {_fmt(r['c'])} | {_fmt(r.get('Td'))} | "
+                 f"{_fmt(r['rho_scale'])} | "
                  f"{_fmt(r['physx_rmse'])} | {_fmt(r['physx_rmse_over_sigma'])} | {_fmt(r['q_sim_T_minus_qT'])} | "
                  f"{_fmt(r['v_sim_T'])} | {_fmt(r['time_to_settle_s'])} | {_fmt(r['n_engine_rollouts'])} | "
                  f"{r.get('mapping') or r.get('own_metric') or ''} |")

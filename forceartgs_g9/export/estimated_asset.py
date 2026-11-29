@@ -1,7 +1,11 @@
 """URDF + USD carrying ONLY the estimated joint dynamics of the rest-to-rest comparison.
 
-Estimated (best PhysX-replayed row of `rest_to_rest_compare/vNNN`, model M q'' + c q' = Q, gravity off, Coulomb off):
+Estimated (best PhysX-replayed row of `rest_to_rest_compare/vNNN`, model M q'' + c q' + f = Q, gravity off; f = Td
+sign(q') while sliding and |f| <= Td while stuck when the Coulomb model was fitted, Td = 0 for the two-term model):
   joint damping        c   (N s/m prismatic, N m s/rad revolute)            -> URDF <dynamics damping>, USD DriveAPI
+  Coulomb level        Td  (N prismatic, N m revolute; static = sliding)   -> URDF <dynamics friction> (URDF semantics:
+                           physical friction effort), USD forceartgs:coulomb_friction_effort (UsdPhysics has none;
+                           physxJoint:jointFriction is a dimensionless coefficient and stays 0)
   moving-part inertia  M   along the joint: revolute = inertia about the joint axis (kg m^2), prismatic = mass (kg)
 Kinematics (joint type, axis, axis point) are the run's own 3DGS hand-off (the same accepted / working joint).
 
@@ -12,7 +16,7 @@ parallel to Wc at the joint origin o: Trans(-o) T_Wc_P), so the joint articulate
 the run: x_Wc(q) = T_Wc_moving(q) T_moving_P x_P. The USD carries the same placement (a `gaussians_3dgs` Xform per link
 with the PLY as an asset path). A 3DGS PLY is not a triangle mesh: a viewer without a Gaussian renderer draws nothing.
 Nothing else is written: no collision, no joint stops (revolute -> URDF `continuous`, prismatic -> infinite limit),
-no static-link inertial, no Coulomb friction. URDF / USD cannot store "axis inertia only", so the
+no static-link inertial, no static friction ABOVE the sliding level. URDF / USD cannot store "axis inertia only", so the
 moving inertial is put where nothing else can enter the 1-DoF dynamics:
   revolute   COM ON the joint axis, tensor M/2 (I + a a^T): exactly M about the axis; the off-axis moments M/2 are the
              smallest valid (triangle-inequality) completion and, with a fixed base and the COM on the axis, change
@@ -22,6 +26,10 @@ Every placeholder is listed in estimated_physics.json. Verification: the URDF is
 constant effort is replayed against the closed-form response of M q'' + c q' = Q, and the engine pose of every 3DGS
 visual (link pose x visual pose, at q = 0 and at a moved q) is checked against the articulation above; the USD is
 read back with pxr (inertia, damping, Gaussian placement and PLY paths).
+The replay applies c and Td with the SAME exact per-step law as the identification (exact_stick_slip, set_qf; the
+URDF drive damping is zeroed in the engine): constant effort above Td vs the closed form, and below Td no motion at all.
+PhysX's own joint-drive damping (what a plain URDF load uses for <dynamics damping>) is replayed too and reported as a
+diagnostic: it is stable but settles too slowly at large c dt / M (measured 4 % low at c dt / M = 0.1, 70 % at 2.5).
 FIT_TO_DEMONSTRATION, not a validated physical twin. Append-only <out_root>/vNNN/.
 """
 from __future__ import annotations
@@ -37,7 +45,8 @@ from pathlib import Path
 
 import numpy as np
 
-SCHEMA = "forceartgs.g9.estimated_joint_dynamics_asset/v2"    # v2: + the 3DGS parts
+SCHEMA = "forceartgs.g9.estimated_joint_dynamics_asset/v3"    # v2: + the 3DGS parts; v3: + Coulomb Td, exact-law check
+WORKER = Path(__file__).resolve().parents[1] / "runtime_scripts" / "sapien_physx_worker.py"   # exact_step lives here
 GAUSSIAN_DIR = "gaussians"
 SIM_PY = sys.executable  # the forceartgs env (pxr + sapien); never another env
 PLACEHOLDER = 1e-6        # not identified, dynamically inert (see module docstring)
@@ -59,11 +68,12 @@ def best_fit(r2r_dir) -> dict:
     M, c = row.get("M"), row.get("c")
     if st.get("status") != "COMPARED" or M is None or c is None:
         raise ValueError(f"{d}: no PhysX-replayed estimate (status {st.get('status')}: {st.get('reason')})")
-    M, c = float(M), float(c)
-    if not (math.isfinite(M) and M > 0 and math.isfinite(c) and c >= 0):
-        raise ValueError(f"{d}: non-physical estimate M={M}, c={c}")
+    M, c, Td = float(M), float(c), float(row.get("Td") or 0.0)
+    if not (math.isfinite(M) and M > 0 and math.isfinite(c) and c >= 0 and math.isfinite(Td) and Td >= 0):
+        raise ValueError(f"{d}: non-physical estimate M={M}, c={c}, Td={Td}")
     jt = (st.get("episode") or {}).get("joint_type")
-    return dict(r2r_dir=str(d), row=row, M=M, c=c, joint_type=jt,
+    return dict(r2r_dir=str(d), row=row, M=M, c=c, Td=Td, joint_type=jt, model=st.get("model"),
+                friction_mode=st.get("friction_mode"),
                 episode_sha256=(st.get("episode") or {}).get("sha256"))
 
 
@@ -76,7 +86,7 @@ def choose_handoff(run, joint_type) -> Path | None:
     return found.get("accepted") or found.get(f"diagnostic_{joint_type}")
 
 
-def joint_dynamics_model(joint: dict, M: float, c: float) -> dict:
+def joint_dynamics_model(joint: dict, M: float, c: float, Td: float = 0.0) -> dict:
     """Link-frame quantities (moving link frame = joint frame at q = 0, axes parallel to the capture world Wc)."""
     a = np.asarray(joint["axis_Wc"], float)
     a = a / np.linalg.norm(a)
@@ -93,7 +103,7 @@ def joint_dynamics_model(joint: dict, M: float, c: float) -> dict:
         if joint.get("origin_Wc") is None:
             placeholders["joint.origin"] = "a slide has no axis point: Wc origin (does not affect the slide)"
     return dict(type=joint["type"], axis=a, origin=o, mass=float(mass), com=np.zeros(3), inertia=I, damping=float(c),
-                M=float(M), placeholders=placeholders,
+                friction=float(Td), M=float(M), placeholders=placeholders,
                 axis_inertia=float(a @ I @ a) if joint["type"] == "revolute" else None)
 
 
@@ -158,8 +168,10 @@ def write_urdf(path: Path, name: str, m: dict, gaussians=()) -> None:
     </visual>""" for g in gaussians}
     static = f'<link name="static_link">{vis["static_link"]}\n  </link>' if "static_link" in vis else '<link name="static_link"/>'
     path.write_text(f"""<?xml version="1.0"?>
-<!-- ESTIMATED joint dynamics only (forceartgs_g9.export.estimated_asset): damping c and the moving-part inertia M
-     along the joint; frame = capture world Wc (metres). No collision, stops, static inertial or friction.
+<!-- ESTIMATED joint dynamics only (forceartgs_g9.export.estimated_asset): damping c, Coulomb friction effort Td
+     (URDF friction = physical friction effort, static = sliding level) and the moving-part inertia M along the joint;
+     frame = capture world Wc (metres). No collision, stops or static inertial. Identified with the exact per-step
+     stick-slip law; PhysX's joint-drive damping deviates from c q' at large c dt / M (see estimated_physics.json).
      Visuals = the run's 3DGS parts (Gaussian PLYs in {GAUSSIAN_DIR}/, not triangle meshes), placed so the joint
      articulates the moving Gaussians as in the run. -->
 <robot name="{name}">
@@ -176,7 +188,7 @@ def write_urdf(path: Path, name: str, m: dict, gaussians=()) -> None:
     <child link="moving_link"/>
     <origin xyz="{f(m['origin'])}" rpy="0 0 0"/>
     <axis xyz="{f(m['axis'])}"/>{lim}
-    <dynamics damping="{m['damping']!r}" friction="0"/>
+    <dynamics damping="{m['damping']!r}" friction="{m['friction']!r}"/>
   </joint>
 </robot>
 """)
@@ -232,6 +244,10 @@ for pr in (st.GetPrim(), mv.GetPrim()):
     pr.CreateAttribute("physxRigidBody:angularDamping", Sdf.ValueTypeNames.Float).Set(0.0)
 J.GetPrim().AddAppliedSchema("PhysxJointAPI")
 J.GetPrim().CreateAttribute("physxJoint:jointFriction", Sdf.ValueTypeNames.Float).Set(0.0)
+J.GetPrim().CreateAttribute("forceartgs:coulomb_friction_effort", Sdf.ValueTypeNames.Double).Set(float(m["friction"]))
+J.GetPrim().SetCustomDataByKey("forceartgs:coulomb_friction", "Td in N m (revolute) / N (prismatic): friction "
+                               "Td sign(q') while sliding, |f| <= Td while stuck (static = sliding level); "
+                               "physxJoint:jointFriction is a dimensionless coefficient and is NOT this")
 T_mv = np.eye(4); T_mv[:3, :3] = R; T_mv[:3, 3] = o                # USD moving_link frame in Wc
 for g in req["gaussians"]:
     parent = st if g["link"] == "static_link" else mv
@@ -255,7 +271,8 @@ out["usd"] = dict(path=req["usd"], mass=UsdPhysics.MassAPI(mp).GetMassAttr().Get
                   axis_inertia=float(x @ I_back @ x), drive=kind,
                   damping_usd=UsdPhysics.DriveAPI(jp, kind).GetDampingAttr().Get(),
                   damping_usd_units="N m s/deg" if kind == "angular" else "N s/m",
-                  stiffness=UsdPhysics.DriveAPI(jp, kind).GetStiffnessAttr().Get())
+                  stiffness=UsdPhysics.DriveAPI(jp, kind).GetStiffnessAttr().Get(),
+                  coulomb_friction_effort=jp.GetAttribute("forceartgs:coulomb_friction_effort").Get())
 gu = []
 for g in req["gaussians"]:
     gp = s2.GetPrimAtPath(f"/{req['name']}/{g['link']}/gaussians_3dgs")
@@ -297,21 +314,54 @@ for qt in (0.0, 0.5 if m["type"] == "revolute" else 0.1):
         W = l.entity_pose.to_transformation_matrix() @ sh.local_pose.to_transformation_matrix()
         E = (J_ if g["link"] == "moving_link" else np.eye(4)) @ np.asarray(g["T_Wc_P"], float)
         gs.append(dict(part=g["part"], q=qt, link=l.name, max_err=float(np.abs(W - E).max())))
-art.set_qpos(np.zeros(1, np.float32)); art.set_qvel(np.zeros(1, np.float32))
 links_rb = [dict(name=l.name, linear_damping=l.linear_damping, angular_damping=l.angular_damping) for l in art.get_links()]
 j = [jj for jj in art.get_active_joints()][0]
-Q = req["Q"]; Mm = m["M"]; c = m["damping"]; T = req["T"]
-qs, vs = [], []
-for k in range(int(round(T / dt))):
-    art.set_qf(np.array([Q], np.float32)); scene.step()
-    qs.append(float(art.get_qpos()[0])); vs.append(float(art.get_qvel()[0]))
-tt = dt * np.arange(1, len(vs) + 1)
-v_ref = Q / c * (1 - np.exp(-c * tt / Mm)) if c > 0 else Q * tt / Mm
-out["sapien"] = dict(sapien_version=sapien.__version__, joint_type=j.type, joint_damping=float(j.damping), joint_friction=float(j.friction),
-                     engine_overrides="link linear/angular damping 0 and joint friction 0 (SAPIEN defaults 0.05), "
-                                      "gravity off -- as in the G10 identification", links=links_rb,
-                     gaussians=gs, Q=Q, T=T, dt=dt, v_end_sim=vs[-1], v_end_closed_form=float(v_ref[-1]),
-                     max_rel_err_v=float(np.max(np.abs(np.asarray(vs) - v_ref)) / max(abs(float(v_ref[-1])), 1e-12)))
+import importlib.util
+_sp = importlib.util.spec_from_file_location("forceartgs_worker", req["worker"])
+W = importlib.util.module_from_spec(_sp); _sp.loader.exec_module(W)
+Mm = m["M"]; c = m["damping"]; Td = m["friction"]; T = req["T"]
+drive_damping_loaded = float(j.damping)                    # what a plain URDF load puts on the PhysX drive
+def _reset():
+    art.set_qpos(np.zeros(1, np.float32)); art.set_qvel(np.zeros(1, np.float32))
+def replay(Q, law):
+    """law 'exact': c and Td by the identification's exact per-step law (drive damping 0, set_qf);
+    'native_drive': PhysX's own drive damping (URDF value), constant effort Q, no Coulomb term."""
+    j.set_drive_properties(0.0, 0.0 if law == "exact" else drive_damping_loaded)
+    I = None
+    if law == "exact":                                     # inertia as the engine integrates it (unit probe)
+        _reset(); art.set_qf(np.array([1.0], np.float32)); scene.step(); I = dt / float(art.get_qvel()[0])
+    _reset(); qs, vs = [], []
+    for k in range(int(round(T / dt))):
+        f = Q
+        if law == "exact":
+            v = float(art.get_qvel()[0])
+            f = I * (float(W.exact_step(v, Q, I, c, Td, Td, dt)) - v) / dt
+        art.set_qf(np.array([f], np.float32)); scene.step()
+        qs.append(float(art.get_qpos()[0])); vs.append(float(art.get_qvel()[0]))
+    return np.asarray(qs), np.asarray(vs), I
+Q = req["Q"]
+tt = dt * np.arange(1, int(round(T / dt)) + 1)
+Qn = Q - Td                                                # net sliding effort (forward motion)
+v_ref = Qn / c * (1 - np.exp(-c * tt / Mm)) if c > 0 else Qn * tt / Mm
+q_ex, v_ex, I_probe = replay(Q, "exact")
+q_nd, v_nd, _ = replay(Qn, "native_drive")
+stick = None
+if Td > 0:
+    q_st, v_st, _ = replay(0.5 * Td, "exact")
+    stick = dict(Q=0.5 * Td, max_abs_q=float(np.max(np.abs(q_st))), max_abs_v=float(np.max(np.abs(v_st))))
+rel = lambda v: float(np.max(np.abs(v - v_ref)) / max(abs(float(v_ref[-1])), 1e-12))
+out["sapien"] = dict(sapien_version=sapien.__version__, joint_type=j.type, drive_damping_loaded_from_urdf=drive_damping_loaded,
+                     joint_friction=float(j.friction),
+                     engine_overrides="link linear/angular damping 0 and joint friction 0 (SAPIEN defaults 0.05; SAPIEN "
+                                      "reads URDF friction as a legacy dimensionless coefficient), gravity off -- as in "
+                                      "the G10 identification", links=links_rb, gaussians=gs, Q=Q, Td=Td, T=T, dt=dt,
+                     law="exact_stick_slip (the identification's law): drive damping 0, c and Td through set_qf",
+                     engine_measured_inertia=I_probe, v_end_sim=float(v_ex[-1]), v_end_closed_form=float(v_ref[-1]),
+                     max_rel_err_v=rel(v_ex), stick_below_Td=stick,
+                     native_drive_diagnostic=dict(
+                         law="PhysX joint drive damping = URDF damping, effort Q - Td (no Coulomb term)",
+                         c_dt_over_M=c * dt / Mm, v_end_sim=float(v_nd[-1]), max_rel_err_v=rel(v_nd),
+                         note="diagnostic only: the drive is stable but settles too slowly at large c dt / M"))
 print("RESULT " + json.dumps(out))
 '''
 
@@ -324,7 +374,8 @@ def build(run, r2r_dir, out_root, *, python=None, log=print) -> dict:
 
     def finish(status, reason, **kw):
         st = dict(schema=SCHEMA, status=status, reason=reason, run=str(run), r2r_dir=str(r2r_dir), out_dir=str(out),
-                  estimate=dict(M=fit["M"], c=fit["c"], joint_type=fit["joint_type"],
+                  estimate=dict(M=fit["M"], c=fit["c"], Td=fit["Td"], joint_type=fit["joint_type"],
+                                Td_units="N m" if fit["joint_type"] == "revolute" else "N", model=fit.get("model"),
                                 M_meaning=("inertia about the joint axis [kg m^2]" if fit["joint_type"] == "revolute"
                                            else "moving mass [kg]"),
                                 c_units="N m s/rad" if fit["joint_type"] == "revolute" else "N s/m",
@@ -341,7 +392,7 @@ def build(run, r2r_dir, out_root, *, python=None, log=print) -> dict:
         return finish("BLOCKED_NO_HANDOFF", f"no {fit['joint_type']} hand-off under {run}/parttwin_handoff "
                                             "(pipeline flags --export-parttwin --export-diagnostic)")
     hj = json.loads(h.read_text())
-    m = joint_dynamics_model(hj["joint"], fit["M"], fit["c"])
+    m = joint_dynamics_model(hj["joint"], fit["M"], fit["c"], fit["Td"])
     try:
         gauss = gaussian_parts(h, hj, m)
     except (ValueError, KeyError) as ex:
@@ -355,16 +406,25 @@ def build(run, r2r_dir, out_root, *, python=None, log=print) -> dict:
     urdf, usd = out / "model.urdf", out / "model.usda"
     write_urdf(urdf, name, m, gauss)
     jm = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in m.items()}
-    prov = dict(r2r_dir=str(r2r_dir), method=fit["row"].get("method"), M=fit["M"], c=fit["c"], handoff=str(h),
-                note="estimated joint damping + moving inertia along the joint only; see estimated_physics.json")
+    prov = dict(r2r_dir=str(r2r_dir), method=fit["row"].get("method"), M=fit["M"], c=fit["c"], Td=fit["Td"],
+                model=fit.get("model"), friction_mode=fit.get("friction_mode"), handoff=str(h),
+                note="estimated joint damping, Coulomb friction and moving inertia along the joint only; "
+                     "see estimated_physics.json")
     (out / "estimated_physics.json").write_text(json.dumps(dict(
         schema=SCHEMA, handoff=str(h), handoff_sha256=_sha(h), handoff_status=hj["source"]["status"],
         joint_from_handoff=hj["joint"], frame="capture world Wc (metres); moving link frame = joint frame at q = 0",
-        written=dict(joint_damping=m["damping"], moving_axis_inertia=m["axis_inertia"],
-                     moving_mass=m["mass"] if m["type"] == "prismatic" else None),
+        written=dict(joint_damping=m["damping"], coulomb_friction_effort=m["friction"],
+                     moving_axis_inertia=m["axis_inertia"], moving_mass=m["mass"] if m["type"] == "prismatic" else None),
+        identified_with=dict(model=fit.get("model"), friction_mode=fit.get("friction_mode"),
+                             law="I q'' = Q - c q' - f; f = Td sign(q') sliding, |f| <= Td stuck; solved exactly per "
+                                 "1 ms step (forceartgs_g9/runtime_scripts/sapien_physx_worker.py exact_step)",
+                             native_physx_drive_caveat="PhysX joint-drive damping (plain URDF / USD load) is stable but "
+                                                       "settles too slowly at large c dt / M: apply c, Td with the "
+                                                       "exact law for the identified behaviour"),
         placeholders=m["placeholders"],
         not_written=["collision", "joint stops / velocity / effort limits", "static-link inertial",
-                     "Coulomb / static friction", "armature", "triangle visual meshes (the visuals are the 3DGS PLYs)"],
+                     "static friction above the sliding level", "armature",
+                     "triangle visual meshes (the visuals are the 3DGS PLYs)"],
         gaussians=dict(
             format="3DGS PLY, byte-identical to the run's hand-off (fields as listed; colour = SH degree 0)",
             frame="Gaussians in the run's canonical frame P; the moving part at joint value q = 0",
@@ -374,9 +434,9 @@ def build(run, r2r_dir, out_root, *, python=None, log=print) -> dict:
             caveat="not a triangle mesh: URDF/USD viewers without a 3DGS renderer draw nothing for it",
             parts=[{k: v for k, v in g.items() if k != "src"} | dict(source=g["src"]) for g in gauss]),
         model=jm), indent=1, default=str))
-    Q = float(m["damping"] * 0.1 if m["damping"] > 0 else m["M"])        # probe effort (only scales the response)
+    Q = m["friction"] + float(m["damping"] * 0.1 if m["damping"] > 0 else m["M"])   # probe: breaks Td, then scales
     T = float(min(2.0, max(0.2, 3 * m["M"] / m["damping"]))) if m["damping"] > 0 else 0.5
-    req = dict(model=jm, name=name, urdf=str(urdf), usd=str(usd), provenance=prov, Q=Q, T=T,
+    req = dict(model=jm, name=name, urdf=str(urdf), usd=str(usd), provenance=prov, Q=Q, T=T, worker=str(WORKER),
                gaussians=[{k: g[k] for k in ("part", "link", "file", "sha256", "T_Wc_P")} for g in gauss])
     p = subprocess.run([python or SIM_PY, "-c", _SIM_SCRIPT, json.dumps(req)], capture_output=True, text=True)
     (out / "verify.log").write_text(f"--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
@@ -388,12 +448,14 @@ def build(run, r2r_dir, out_root, *, python=None, log=print) -> dict:
     (out / "verification.json").write_text(json.dumps(ver, indent=1))
     usd_ok = (math.isclose(ver["usd"]["axis_inertia"], m["M"], rel_tol=1e-4) if m["type"] == "revolute" else
               math.isclose(ver["usd"]["mass"], m["M"], rel_tol=1e-6))
-    sim_ok = ver["sapien"]["max_rel_err_v"] < 0.02
+    stick = ver["sapien"].get("stick_below_Td")
+    sim_ok = ver["sapien"]["max_rel_err_v"] < 0.02 and (stick is None or stick["max_abs_q"] < 1e-9)
     g_err = [e.get("max_err", math.inf) for e in ver["sapien"]["gaussians"]] + \
             [e["max_err_T_Wc_P"] if e["resolved"] else math.inf for e in ver["usd"]["gaussians"]]
     g_ok = len(g_err) == 3 * len(gauss) and max(g_err) < 1e-5               # float32 engine poses
     status = "EXPORTED" if usd_ok and sim_ok and g_ok else "EXPORTED_CHECK_FAILED"
-    return finish(status, f"{m['type']} M={m['M']:.4g} c={m['damping']:.4g}; SAPIEN replay max rel err "
+    return finish(status, f"{m['type']} M={m['M']:.4g} c={m['damping']:.4g} Td={m['friction']:.4g}; SAPIEN exact-law "
+                          f"replay max rel err "
                           f"{ver['sapien']['max_rel_err_v']:.2%}; USD read-back {'OK' if usd_ok else 'MISMATCH'}; "
                           f"3DGS static+moving placed {'OK' if g_ok else 'MISMATCH'} (max err {max(g_err):.1e})",
                   gaussians=[out / g["file"] for g in gauss],

@@ -345,8 +345,8 @@ def validate_config(cfg):
         raise BehavioralContractError("native Isaac PhysX backend is not implemented (NOT_IMPLEMENTED_BACKEND)")
     if not sim["full_continuous_rollout"] or not sim["require_clean_passive_readback"]:
         raise BehavioralContractError("full continuous rollout with clean passive readback is required")
-    if cfg["model"]["friction_mode"] not in ("external_effort_surrogate", "frictionless_physx"):
-        raise BehavioralContractError("friction_mode external_effort_surrogate | frictionless_physx")
+    if cfg["model"]["friction_mode"] not in ("external_effort_surrogate", "frictionless_physx", "exact_stick_slip"):
+        raise BehavioralContractError("friction_mode external_effort_surrogate | frictionless_physx | exact_stick_slip")
     if cfg["model"]["physical_bounds_source"] != "existing_g10_and_geometry_prior":
         raise BehavioralContractError("physical_bounds_source must be existing_g10_and_geometry_prior")
     if lo["event_weight"] != 0.0:
@@ -554,8 +554,12 @@ def validate_wrench_config(cfg):
                                       "NOT_IMPLEMENTED_BACKEND)")
     if ph["engine"] == "sapien_gpu_physx" and not str(ph["device"]).startswith("cuda"):
         raise BehavioralContractError("sapien_gpu_physx needs a CUDA device")
-    if ph["friction_mode"] not in ("external_effort_surrogate", "frictionless_physx"):
-        raise BehavioralContractError("physics.friction_mode external_effort_surrogate | frictionless_physx")
+    if ph["friction_mode"] not in ("external_effort_surrogate", "frictionless_physx", "exact_stick_slip"):
+        raise BehavioralContractError("physics.friction_mode external_effort_surrogate | frictionless_physx | "
+                                      "exact_stick_slip")
+    if ph["friction_mode"] == "exact_stick_slip" and ph["gravity"] != "zero":
+        raise BehavioralContractError("physics.friction_mode exact_stick_slip needs physics.gravity zero (a gravity "
+                                      "load is not in its stick test)")
     if ph["gravity"] not in ("geometry", "zero"):
         raise BehavioralContractError("physics.gravity geometry | zero")
     if ph["gravity"] == "zero" and cfg["diagnostics"]["zero_gravity_alternative"]:
@@ -569,7 +573,8 @@ def validate_wrench_config(cfg):
     if ph["coulomb_friction"] == "off" and "dynamic_effort" in f["profile_parameters"]:
         raise BehavioralContractError("physics.coulomb_friction off: dynamic_effort is fixed at 0, do not profile it")
     if float(ph["static_excess"]) != 0.0:
-        raise BehavioralContractError("physics.static_excess must be 0: the SAPIEN surrogate has no stiction")
+        raise BehavioralContractError("physics.static_excess must be 0 (static = sliding Coulomb level Td; "
+                                      "exact_stick_slip sticks while |Q| <= Td)")
     if float(ph["fixed_armature"]) < 0 or not float(ph["timestep_s"]) > 0:
         raise BehavioralContractError("physics.fixed_armature >= 0 and timestep_s > 0")
     if float(lo["increment_weight"]) < 0:

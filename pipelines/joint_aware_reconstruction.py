@@ -38,6 +38,9 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+if __name__ == "__main__":                                       # one repo, one env: before the torch imports
+    from utils.forceartgs_env import reexec_in_forceartgs  # noqa: E402
+    reexec_in_forceartgs()
 
 from estimotion_2part.joint_discovery.integration_contract import (  # noqa: E402
     AuthorityError, JointAuthority, atomic_write_json, authority_from_discovery, derive_estimated_joint,

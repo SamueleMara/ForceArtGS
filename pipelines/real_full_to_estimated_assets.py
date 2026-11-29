@@ -34,10 +34,15 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from utils.forceartgs_env import reexec_in_forceartgs  # noqa: E402
+
+if __name__ == "__main__":
+    reexec_in_forceartgs()                                        # every step runs in the forceartgs env
 REAL = Path(os.environ.get("FORCEARTGS_REAL_ROOT",                 # server: export the dataset root
                            "/media/samuelemara/Extreme SSD/Samuele/Backup_09_10_26/Sapien/output/real"))
 OUTPUT_ROOT = os.environ.get("FORCEARTGS_OUTPUT_ROOT", "/media/samuelemara/Extreme SSD/")   # allowed output prefix
-PY = sys.executable                                               # the forceartgs env (run the driver with it)
+PY = sys.executable                                               # the forceartgs env (re-exec above)
 FIRST = ["final_red_fridge_episode_000000", "final_orange_suitecase_episode_000000", "final_black_box_episode_000000",
          "final_robot_dog_episode_000000", "white_drawer_20261021_161154_episode_000000"]
 
@@ -70,7 +75,7 @@ CODE_ERRORS = ("NameError", "ImportError", "ModuleNotFoundError", "SyntaxError",
                "UnboundLocalError", "IndentationError")
 
 
-ASSET_SCHEMA = "forceartgs.g9.estimated_joint_dynamics_asset/v2"   # + the 3DGS parts next to the URDF
+ASSET_SCHEMA = "forceartgs.g9.estimated_joint_dynamics_asset/v3"   # v2 + the 3DGS parts; v3 + Coulomb Td, exact-law check
 
 
 class CodeError(RuntimeError):
@@ -274,13 +279,13 @@ def scene(out: Path, sc: str, args) -> dict:
         log(out, f"{sc} [3/4] no PhysX-replayed estimate ({row['r2r_status']}): no URDF / USD")
         return row
     b = st["best_row"]
-    row.update(joint_type=st["episode"]["joint_type"], M=b["M"], c=b["c"], method=b.get("method"),
-               rmse_over_sigma=b.get("physx_rmse_over_sigma"))
+    row.update(joint_type=st["episode"]["joint_type"], M=b["M"], c=b["c"], Td=b.get("Td"), method=b.get("method"),
+               rmse_over_sigma=b.get("physx_rmse_over_sigma"), model=st.get("model"))
     # ---------------------------------------------------------------- 4. URDF + USD with the estimate
     a_root = out / "estimated_assets" / sc
     ad, ast = latest_status(a_root)
     if ast is None or ast.get("r2r_dir") != str(d) or ast.get("schema") != ASSET_SCHEMA:   # older asset: re-export
-        log(out, f"{sc} [4/4] URDF + USD (M={b['M']:.4g}, c={b['c']:.4g})")
+        log(out, f"{sc} [4/4] URDF + USD (M={b['M']:.4g}, c={b['c']:.4g}, Td={float(b.get('Td') or 0.0):.4g})")
         sh([PY, "-m", "forceartgs_g9.cli", "estimated-asset", "--run", run, "--r2r", d, "--out-root", a_root], {},
            out / "logs" / f"{sc}.4_asset.log")
         ad, ast = latest_status(a_root)
@@ -309,12 +314,14 @@ def summary(out: Path, rows=None) -> None:
     rows = all_rows(out) if rows is None else rows
     L = ["# Real episode_000000: estimated joint dynamics -> URDF / USD", "",
          f"{time.strftime('%F %T')}. M = inertia about the joint axis [kg m^2] (revolute) or moving mass [kg] "
-         "(prismatic); c = viscous joint damping. FIT_TO_DEMONSTRATION, not a validated physical twin.", "",
-         "| scene | selection | joint | M | c | best method | PhysX rmse/sigma | G10 fits | asset | URDF |",
-         "|" + "---|" * 10]
+         "(prismatic); c = viscous joint damping; Td = Coulomb friction effort (N m / N; static = sliding level, the "
+         "joint sticks while |Q| <= Td; '-' = two-term model). FIT_TO_DEMONSTRATION, not a validated physical twin.", "",
+         "| scene | selection | joint | M | c | Td | best method | PhysX rmse/sigma | G10 fits | asset | URDF |",
+         "|" + "---|" * 11]
     for r in rows:
         f = lambda k, fmt="{:.4g}": fmt.format(r[k]) if isinstance(r.get(k), (int, float)) else (r.get(k) or "-")
         L.append(f"| {r['scene']} | {r.get('selection', '-')} | {r.get('joint_type', '-')} | {f('M')} | {f('c')} | "
+                 f"{f('Td')} | "
                  f"{r.get('method', '-')} | {f('rmse_over_sigma', '{:.3g}')} | {r.get('g10_fits', '-')} | "
                  f"{(r.get('asset_status') or r.get('r2r_status') or r.get('step') or '-')[:90]} | {r.get('urdf') or '-'} |")
     (out / "estimated_assets").mkdir(parents=True, exist_ok=True)
@@ -322,6 +329,16 @@ def summary(out: Path, rows=None) -> None:
         tmp = out / "estimated_assets" / f".{name}.{os.getpid()}"      # parallel jobs: whole files only
         tmp.write_text(text)
         tmp.replace(out / "estimated_assets" / name)
+
+
+def require_forceartgs_env() -> None:
+    """Every step runs with THIS interpreter (sys.executable is handed to the shell steps as FORCEARTGS_PYTHON): started
+    from another env (e.g. a bare `python` in conda base) every scene fails in its first second. Refuse up front."""
+    import importlib.util
+    missing = [m for m in ("torch", "sapien", "nerfstudio") if importlib.util.find_spec(m) is None]
+    if missing:
+        sys.exit(f"{sys.executable} lacks {missing}: run the driver with the forceartgs interpreter, "
+                 f"~/miniconda3/envs/forceartgs/bin/python pipelines/real_full_to_estimated_assets.py ...")
 
 
 def main():
@@ -336,6 +353,7 @@ def main():
     ap.add_argument("--pinn-device", choices=("cpu", "cuda"), default="cpu",
                     help="device of the step-3 PINNs (default cpu: faster for these small nets, measured)")
     a = ap.parse_args()
+    require_forceartgs_env()
     pat = re.compile(r"_episode_\d{6}$" if a.episodes == "all" else r"_episode_000000$")
     allsc = sorted(p.name for p in REAL.iterdir() if p.is_dir() and pat.search(p.name))
     scenes = a.scenes or ([s for s in FIRST if s in allsc] + [s for s in allsc if s not in FIRST])

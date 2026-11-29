@@ -47,13 +47,30 @@ def test_T12_genuine_rotation_with_a_plausible_hinge_stays_revolute_and_force_ca
 
 
 def test_T13_neither_model_explains_the_motion_keeps_model_inconsistent_with_reasons():
-    a = sel(sep="SEPARABLE", ho_pref="revolute")                       # real rotation, R better, but impossible hinge
-    b = sel(inconsistent=True)                                         # two rigid groups
+    def sel_old(force=None, **kw):
+        ev = selector_inputs(**kw)
+        rob = dict(contact=dict(status="ABSTAIN"), force=dict(status="ABSTAIN"))
+        if force is not None:
+            rob["force_guided"] = force
+        return select_physical_joint(**ev, robot_evidence=rob, cfg=dict(always_select_joint_type=False))
+    a = sel_old(sep="SEPARABLE", ho_pref="revolute")                   # real rotation, R better, but impossible hinge
+    b = sel_old(inconsistent=True)                                     # two rigid groups
     for d in (a, b):
         assert d.physical_joint_status == "MODEL_INCONSISTENT" and d.working_motion_model == "none" and d.reasons
     assert "ROTATION_INCOMPATIBLE_WITH_SLIDE" in a.failure_codes
-    c = sel(force=dict(status="FAVOURS_REVOLUTE"))                     # force favours a geometrically failed R
+    c = sel_old(force=dict(status="FAVOURS_REVOLUTE"))                 # force favours a geometrically failed R
     assert c.physical_joint_status == "MODEL_INCONSISTENT"
+
+
+def test_T13b_default_always_delivers_revolute_or_prismatic_with_the_diagnosis_kept():
+    a = sel(sep="SEPARABLE", ho_pref="revolute")
+    b = sel(inconsistent=True)
+    c = sel(force=dict(status="FAVOURS_REVOLUTE"))
+    for d, diag in ((a, "MODEL_INCONSISTENT"), (b, "MODEL_INCONSISTENT"), (c, "MODEL_INCONSISTENT")):
+        assert d.working_motion_model in ("revolute", "prismatic") and d.physical_joint_status == "TYPE_UNOBSERVABLE"
+        assert f"JOINT_TYPE_FROM_{diag}" in d.failure_codes and d.physics_joint_export_ready is False
+    assert a.working_motion_model == "revolute"                        # held-out blocks prefer R
+    assert "ROTATION_INCOMPATIBLE_WITH_SLIDE" in a.failure_codes and "SUPPORT_INCONSISTENT" in b.failure_codes
 
 
 def test_T15_no_declaration_input_anywhere_in_the_automatic_path():

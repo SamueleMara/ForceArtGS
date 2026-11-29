@@ -147,3 +147,29 @@ def test_exported_folder_is_self_contained_and_articulates_the_gaussians(tmp_pat
     p = subprocess.run([sys.executable, "-c", code, str(moved / "model.urdf")], capture_output=True, text=True,
                        cwd=tmp_path)
     assert p.returncode == 0 and "['moving_3dgs', 'static_3dgs']" in p.stdout, p.stderr[-500:]
+
+
+@pytest.mark.parametrize("M,c,Td", [(4.837, 9735.0, 0.0),        # the real wooden box estimate: c dt / M = 2.01
+                                    (0.38, 0.5, 1.2)])             # Coulomb model: friction effort Td
+def test_export_verifies_with_the_identification_law_heavy_damping_and_coulomb(tmp_path, M, c, Td):
+    pytest.importorskip("sapien")
+    pytest.importorskip("pxr")
+    rng = np.random.default_rng(4)
+    run = tmp_path / "run"
+    _handoff(run, "revolute", rng)
+    r2r = tmp_path / "r2r"
+    r2r.mkdir()
+    (r2r / "STATUS.json").write_text(json.dumps(dict(status="COMPARED", best_row=dict(M=M, c=c, Td=Td, method="t"),
+                                                     episode=dict(joint_type="revolute", sha256="x"))))
+    st = EA.build(run, r2r, tmp_path / "assets", log=lambda *_: None)
+    assert st["status"] == "EXPORTED", st["reason"]
+    sp = st["verification"]["sapien"]
+    assert sp["max_rel_err_v"] < 0.02 and sp["engine_measured_inertia"] == pytest.approx(M, rel=1e-3)
+    assert st["estimate"]["Td"] == Td
+    urdf = Path(st["urdf"]).read_text()
+    assert f'friction="{Td!r}"' in urdf and f'damping="{c!r}"' in urdf
+    if Td > 0:
+        assert sp["stick_below_Td"]["max_abs_q"] == 0.0
+        assert st["verification"]["usd"]["coulomb_friction_effort"] == pytest.approx(Td)
+    else:                                          # PhysX's own drive damping deviates here (reported, not hidden)
+        assert sp["native_drive_diagnostic"]["max_rel_err_v"] > 0.05

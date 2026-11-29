@@ -348,7 +348,8 @@ def select_physical_joint(*, motion_evidence, model_fits, common_support, attach
     ``predictive_evidence``: dict(separation, heldout)
     """
     c = dict(min_moving_tracks=20, max_axis_disagreement_deg=15.0, max_camera_axis_disagreement_deg=25.0,
-             max_support_noise_ratio=2.0, prismatic_margin=3.0, render_min_blocks=6, render_min_seeds=2)
+             max_support_noise_ratio=2.0, prismatic_margin=3.0, render_min_blocks=6, render_min_seeds=2,
+             always_select_joint_type=True)
     c.update(cfg or {})
     rot = motion_evidence.get("rotation", {})
     sa = motion_evidence.get("shared_axis", {})
@@ -370,7 +371,35 @@ def select_physical_joint(*, motion_evidence, model_fits, common_support, attach
         "rotation_upper_bound_deg"), null_q95_deg=null.get("net_abs_rotation_q95_deg"),
         axis_cone95_deg=sa.get("axis_cone95_deg"), hinge_line_sd_m=hinge.get("line_sd_m"))
 
+    def joint_type_choice():
+        """The better-supported 1-DoF type when the evidence does not certify one: held-out time-block prediction
+        first (the same blocks the fits never saw) -- only when the R / P predictions are distinguishable at the
+        measurement noise, as everywhere else in this selector -- then a MEASURED rotation (net rotation beyond the
+        calibrated no-rotation null: a slide cannot rotate, whether or not the axis is stable across intervals), else
+        the slide (zero rotation is the simpler hypothesis)."""
+        ho_pref = ho.get("preference") if ho.get("status") == "OK" else None
+        if ho_pref in ("revolute", "prismatic") and sep.get("status") != "INDISTINGUISHABLE":
+            return ho_pref, (f"held-out time blocks prefer the {ho_pref} fit (R/P predictions "
+                             f"{sep.get('status', 'separation not evaluated')})")
+        if rot.get("rotation_detected"):
+            ci = rot.get("net_rotation_ci95_deg")
+            return "revolute", (f"a rotation of {rot.get('net_rotation_deg', float('nan')):.1f} deg (95% CI "
+                                f"{np.round(ci, 1).tolist() if ci is not None else None}) is measured beyond the "
+                                "no-rotation null: a slide cannot rotate")
+        return "prismatic", ("R/P predictions indistinguishable and no rotation measured beyond the null: the slide "
+                             "(zero rotation) is the simpler hypothesis")
+
     def decide(status, working, sel, ready=False):
+        if c["always_select_joint_type"] and not legacy_r_first and working not in ("revolute", "prismatic"):
+            # the scene is still articulated: deliver a revolute or prismatic joint, never "none" / "static". The
+            # diagnosis that would have stopped the chain is kept (failure code + reasons); the type is NOT certified
+            kind, why = joint_type_choice()
+            codes.append(f"JOINT_TYPE_FROM_{status}")
+            reasons.append(f"joint type {kind} delivered despite {status}: {why} (not certified, working model)")
+            ev["joint_type_choice"] = dict(diagnosis=status, chosen=kind, rule=why,
+                                           heldout=ho.get("preference") if ho.get("status") == "OK" else ho.get("status"))
+            cf.setdefault("revolute" if kind == "prismatic" else "prismatic", f"less supported than {kind}: {why}")
+            status, working, sel, ready = "TYPE_UNOBSERVABLE", kind, None, False
         return PhysicalDecision(status, working, not status.startswith("IDENTIFIED_"), ready, sel, reasons, ev, unc,
                                 codes, cf)
 

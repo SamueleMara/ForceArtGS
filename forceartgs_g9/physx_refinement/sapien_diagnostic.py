@@ -33,7 +33,8 @@ import numpy as np
 from .objective import Episode, PhysicalParameters, SimulationResult
 
 WORKER = Path(__file__).resolve().parents[1] / "runtime_scripts" / "sapien_physx_worker.py"
-MODES = {"frictionless_physx": "frictionless", "external_effort_surrogate": "external_effort_surrogate"}
+MODES = {"frictionless_physx": "frictionless", "external_effort_surrogate": "external_effort_surrogate",
+         "exact_stick_slip": "exact_stick_slip"}     # exact: viscous + Coulomb + stiction solved per step (worker)
 
 
 def default_engine_python():
@@ -183,6 +184,14 @@ def _in_process():
     return mod.run_request
 
 
+def _check_probe(rb, I_expect, rtol=1e-3):
+    """exact_stick_slip: the inertia the engine actually integrates (unit-effort probe) must be the scaled URDF axis
+    inertia + armature (float32 engine state: 1e-3 relative)."""
+    I_probe = rb.get("engine_measured_inertia")
+    if I_probe is not None and abs(I_probe - I_expect) > rtol * max(abs(I_expect), 1e-12):
+        raise RuntimeError(f"engine-measured joint inertia {I_probe:.9g} != URDF axis inertia + armature {I_expect:.9g}")
+
+
 class IsolatedSapienCpu:
     """Callable compatible with RefinementLoss. Instantiates clean PhysX per candidate.
 
@@ -243,7 +252,7 @@ class IsolatedSapienCpu:
         return p
 
     def request(self, theta: PhysicalParameters, ep: Episode) -> dict:
-        if theta.static_effort > theta.dynamic_effort + 1e-12:
+        if theta.static_effort > theta.dynamic_effort + 1e-12 and self.friction_mode != "exact_stick_slip":
             raise ValueError("SAPIEN surrogate cannot reproduce static breakaway: use native PhysX axis friction")
         if self.friction_mode == "frictionless_physx" and (theta.dynamic_effort or theta.viscous):
             raise ValueError("frictionless_physx cannot identify nonzero friction")
@@ -251,6 +260,7 @@ class IsolatedSapienCpu:
         return dict(urdf=str(self._scaled(theta.rho_scale)), moving_link=self.moving_link, joint_name=self.joint_name,
                     timestep=self.dt, gravity=self.gravity.tolist(), friction_mode=MODES[self.friction_mode],
                     viscous=float(theta.viscous), dynamic_effort=float(theta.dynamic_effort),
+                    static_effort=float(theta.static_effort),
                     armature=float(theta.armature), effective_inertia=self.effective_inertia(theta),
                     q0=float(ep.q0), v0=float(ep.v0), t0=float(ep.t_s[0]), t_query=ep.t_s.tolist(),
                     effort_t_s=(ep.input_t_s.tolist() if forced else [float(ep.t_s[0])]),
@@ -266,6 +276,7 @@ class IsolatedSapienCpu:
             raise RuntimeError(f"engine axis inertia {I_engine:.9g} != scaled URDF {I_expect:.9g}")
         if abs(float(rb["armature"][0]) - theta.armature) > 1e-6 * max(1.0, theta.armature):
             raise RuntimeError("armature readback mismatch")
+        _check_probe(rb, I_expect + theta.armature)
         if int(out.get("n_contacts", 0)) > 0:
             raise RuntimeError(f"{out['n_contacts']} unintended contact(s) in a passive single-joint rollout")
         lim = np.asarray(rb.get("qlimits") or [[-np.inf, np.inf]], float).reshape(-1, 2)[0]
@@ -316,6 +327,7 @@ class IsolatedSapienGpu(IsolatedSapienCpu):
             raise RuntimeError(f"engine axis inertia {I_engine:.9g} != scaled URDF {I_expect:.9g}")
         if abs(float(rb["armature"][0]) - theta.armature) > 1e-6 * max(1.0, theta.armature):
             raise RuntimeError("armature readback mismatch")
+        _check_probe(rb, I_expect + theta.armature)
         lim = np.asarray(rb.get("qlimits") or [[-np.inf, np.inf]], float).reshape(-1, 2)[0]
         if np.isfinite(lim).all() and (q.min() <= lim[0] + 1e-6 or q.max() >= lim[1] - 1e-6):
             raise RuntimeError("rollout reached a joint limit (limit impulse in an assumed sliding window)")
@@ -328,7 +340,7 @@ class IsolatedSapienGpu(IsolatedSapienCpu):
             raise ValueError(f"batch of {len(thetas)} candidates needs more scaled URDFs than the cache keeps "
                              f"({self.URDF_CACHE}): split the batch")
         for th in thetas:
-            if th.static_effort > th.dynamic_effort + 1e-12:
+            if th.static_effort > th.dynamic_effort + 1e-12 and self.friction_mode != "exact_stick_slip":
                 raise ValueError("SAPIEN surrogate cannot reproduce static breakaway: use native PhysX axis friction")
             if self.friction_mode == "frictionless_physx" and (th.dynamic_effort or th.viscous):
                 raise ValueError("frictionless_physx cannot identify nonzero friction")
@@ -336,7 +348,8 @@ class IsolatedSapienGpu(IsolatedSapienCpu):
         req = dict(kind="batch_gpu", device=self.device, moving_link=self.moving_link, joint_name=self.joint_name,
                    timestep=self.dt, gravity=self.gravity.tolist(), friction_mode=MODES[self.friction_mode],
                    candidates=[dict(urdf=str(self._scaled(th.rho_scale)), viscous=float(th.viscous),
-                                    dynamic_effort=float(th.dynamic_effort), armature=float(th.armature),
+                                    dynamic_effort=float(th.dynamic_effort), static_effort=float(th.static_effort),
+                                    armature=float(th.armature),
                                     effective_inertia=self.effective_inertia(th)) for th in thetas],
                    q0=float(ep.q0), v0=float(ep.v0), t0=float(ep.t_s[0]), t_query=ep.t_s.tolist(),
                    effort_t_s=(ep.input_t_s.tolist() if forced else [float(ep.t_s[0])]),

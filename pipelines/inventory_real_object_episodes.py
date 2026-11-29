@@ -62,4 +62,9 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+    from utils.forceartgs_env import reexec_in_forceartgs
+    reexec_in_forceartgs()                                    # one repo, one env
     main()

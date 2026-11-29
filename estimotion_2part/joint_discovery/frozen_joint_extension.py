@@ -17,6 +17,15 @@ range that CONTAINS the clip frames. Nothing is re-estimated about the joint; no
 5. The extended authority keeps the parent's q / sigma UNCHANGED on the parent's frames and adds the measured frames
    outside them (same gauge: q(ref) = 0 at the parent's reference frame). It is a NEW versioned authority with
    parent_authority_id; the parent is never modified.
+6. Base frame (``base_frame``): a joint coordinate is the pose of the part RELATIVE TO ITS BASE. Real bases are nudged
+   by the push (5-10 mm on the toolbox, fridge, boxes), and a world-frame q then carries that nudge. The base's rigid
+   motion is estimated per frame on the static tracks (support_consistency.estimate_base_motion: robust, seeded with
+   the low-motion tracks, iterated as the base set grows; gauge = the parent's reference frame), the moving-track
+   points are expressed in the base frame and q is solved there with the same frozen joint. Gated like the moving
+   support: applied when the base excursion is >= ``base_min_excursion_m`` and <= ``base_max_fraction`` x the part
+   motion; then the base-frame q replaces the world q on EVERY frame (parent frames included: mixing the two would put
+   the nudge back as a jump), re-gauged to the parent's q at its reference frame. Step 4 still validates the WORLD q
+   against the parent (the parent is a world-frame fit); the size of the correction is reported.
 """
 from __future__ import annotations
 
@@ -29,6 +38,7 @@ from scipy.optimize import minimize_scalar
 
 from .integration_contract import AuthorityError, JointAuthority
 from .rigid_kinematics import A_joint
+from .support_consistency import _to_base_frame, estimate_base_motion
 
 SCHEMA = "estimotion.joint_discovery.frozen_joint_q_extension/v1"
 
@@ -87,8 +97,117 @@ def _solve(auth, Xc, x, tau):
     return q, sd, len(x), n_eff
 
 
+def _track_span(obs, x, min_obs=3):
+    """Per track: 2 x p90 |x(t) - median_t x(t)| over its depth-anchored, non-edge observations (NaN below min_obs)."""
+    h = obs.has_3d & ~obs.depth_edge & np.isfinite(x).all(1)
+    tr, X = obs.track[h], x[h]
+    out = np.full(obs.n_tracks, np.nan)
+    o = np.argsort(tr, kind="stable")
+    tr, X = tr[o], X[o]
+    cut = np.flatnonzero(np.diff(tr)) + 1
+    for g, xx in zip(np.split(tr, cut), np.split(X, cut)):
+        if len(g) >= min_obs:
+            out[g[0]] = 2.0 * np.percentile(np.linalg.norm(xx - np.median(xx, 0), axis=1), 90)
+    return out
+
+
+def _canonical(auth, trk, tim, x, sel, q_of_t, frames):
+    """Canonical point per selected track: median of A(q(t))^-1 x(t) over ``frames`` with a finite q."""
+    canon = {}
+    m = np.isin(trk, sel) & np.isin(tim, frames) & np.isfinite(q_of_t[tim])
+    idx = np.flatnonzero(m)
+    order = idx[np.argsort(trk[idx], kind="stable")]
+    utr, st, cnt = np.unique(trk[order], return_index=True, return_counts=True)
+    for tr, s0, n in zip(utr, st, cnt):
+        mk = order[s0:s0 + n]
+        canon[int(tr)] = np.median(_pull_back(auth, q_of_t[tim[mk]], x[mk]), axis=0)
+    return canon
+
+
+def _solve_all(auth, trk, tim, x, canon, T, tau_m, min_points):
+    q_out, s_out, n_out = np.full(T, np.nan), np.full(T, np.nan), np.zeros(T, int)
+    keys = np.array(sorted(canon), int)
+    has = np.isin(trk, keys)
+    for t in range(T):
+        mk = has & (tim == t)
+        n_out[t] = int(mk.sum())
+        if mk.sum() < min_points:
+            continue
+        Xc = np.stack([canon[int(i)] for i in trk[mk]])
+        q_out[t], s_out[t], _, _ = _solve(auth, Xc, x[mk], tau_m)
+    return q_out, s_out, n_out
+
+
+def base_frame_q(auth, obs, sel, q_world, t_ref, overlap_t, *, tau_m, min_points, min_obs=3, min_excursion_m=0.003,
+                 max_fraction=0.25, static_span_m=0.005, seed_fraction=0.1, outer=3, smooth_window=5,
+                 jitter_k=5.0) -> dict:
+    """q measured RELATIVE TO THE BASE (module docstring, step 6). Returns dict(applied, q, sigma, n_points, report)."""
+    T = obs.frame_map.T
+    span_w = _track_span(obs, obs.x_w, min_obs)
+    is_sel = np.zeros(obs.n_tracks, bool)
+    is_sel[np.asarray(sel, int)] = True
+    mv = is_sel & np.isfinite(span_w)
+    part_w = float(np.percentile(span_w[mv], 90)) if mv.any() else 0.0
+    ok = np.isfinite(span_w) & ~is_sel
+    base = ok & (span_w < max(static_span_m, seed_fraction * part_w))
+    bm, it, span_b = None, 0, span_w
+    for it in range(outer):
+        bm = estimate_base_motion(obs, base, reference_time=t_ref, smooth_window=smooth_window)
+        if bm["status"] != "OK":
+            break
+        xb = _to_base_frame(obs, bm["R"], bm["p"])
+        span_b = _track_span(obs, xb, min_obs)
+        # static in the base frame: within the noise of the base set itself (2 x its median span: pure noise has a
+        # span of ~5 sigma, so a fixed few mm would drop a noisy base), never below static_span_m, never above the
+        # low-motion seed level
+        sb = span_b[base & np.isfinite(span_b)]
+        thr_b = min(max(static_span_m, 2.0 * float(np.median(sb)) if len(sb) else static_span_m),
+                    max(static_span_m, seed_fraction * part_w))
+        new = ~is_sel & np.isfinite(span_b) & (span_b < thr_b)
+        changed = int((new != base).sum())
+        base = new
+        if changed <= 0.01 * max(int(base.sum()), 1):
+            break
+    if bm is None or bm["status"] != "OK":
+        return dict(applied=False, report=dict(status=(bm or {}).get("status", "NOT_TESTABLE"), applied=False,
+                                               reason=(bm or {}).get("reason", "no static tracks")))
+    part_b = float(np.nanpercentile(span_b[is_sel], 90)) if np.isfinite(span_b[is_sel]).any() else 0.0
+    exc = float(bm["excursion_m"])
+    jit = float(bm.get("jitter_m") or 0.0)
+    floor = max(min_excursion_m, jitter_k * jit)
+    applied = bool(exc >= floor and part_b > 0 and exc <= max_fraction * part_b)
+    rep = dict(status="OK", applied=applied, excursion_m=exc, part_p90_span_m=part_b,
+               max_rotation_deg=bm["max_rotation_deg"], max_translation_m=bm["max_translation_m"],
+               n_base_tracks=bm["n_base_tracks"], n_fitted_frames=bm["n_fitted_frames"],
+               reference_time=int(bm["reference_time"]), outer_iterations=it + 1, static_threshold_m=thr_b,
+               jitter_m=jit, smooth_window=bm.get("smooth_window"), excursion_floor_m=floor,
+               reason=("base nudged: q measured relative to the base" if applied else
+                       f"base excursion {1000 * exc:.1f} mm < max({1000 * min_excursion_m:.1f} mm, {jitter_k:g} x "
+                       f"frame jitter {1000 * jit:.2f} mm) (fixed base)" if exc < floor else
+                       f"base excursion {1000 * exc:.1f} mm > {max_fraction:.0%} of the part motion "
+                       f"{1000 * part_b:.1f} mm: not a nudge, world q kept"),
+               rule=f"smoothed base motion (running median over {smooth_window} frames); applied when its excursion "
+                    f">= max({min_excursion_m} m, {jitter_k:g} x per-frame jitter) and <= {max_fraction} x p90 part "
+                    "span (base frame)")
+    if not applied:
+        return dict(applied=False, report=rep)
+    m3 = obs.has_3d
+    trk, tim = obs.track[m3], obs.time[m3]
+    xb3 = xb[m3]
+    q_cur = np.asarray(q_world, float)
+    for _ in range(2):                                  # canonical points with the current q, then re-solve
+        canon = _canonical(auth, trk, tim, xb3, sel, q_cur, overlap_t)
+        q_b, s_b, n_b = _solve_all(auth, trk, tim, xb3, canon, T, tau_m, min_points)
+        q_cur = np.where(np.isfinite(q_b), q_b, q_cur)
+    rep["per_frame_translation_m"] = [[round(float(v), 6) for v in row] for row in bm["p"]]
+    rep["per_frame_rotation_deg"] = [round(float(np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1)))), 4)
+                                     for r in bm["R"]]
+    return dict(applied=True, q=q_b, sigma=s_b, n_points=n_b, report=rep)
+
+
 def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3, min_overlap_obs=3,
-                     min_points=8, k_sigma=3.0, rel_tol=0.02, sources=None) -> dict:
+                     min_points=8, k_sigma=3.0, rel_tol=0.02, sources=None, base_frame=True,
+                     base_min_excursion_m=0.003, base_max_fraction=0.25) -> dict:
     """Returns dict(status, report, authority | None). ``obs``: TrackObservations over a frame range containing the
     parent's frames (same scene / cameras / world frame)."""
     if auth.joint_type not in ("revolute", "prismatic"):
@@ -108,7 +227,8 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
                            parent=[int(src_auth[0]), int(src_auth[-1]), int(len(src_auth))],
                            overlap=int(len(overlap_t)), parent_frames_missing_from_extension=missing[:20]),
                settings=dict(tau_m=tau_m, moving_ratio=moving_ratio, min_overlap_obs=min_overlap_obs,
-                             min_points=min_points, k_sigma=k_sigma, rel_tol=rel_tol),
+                             min_points=min_points, k_sigma=k_sigma, rel_tol=rel_tol, base_frame=base_frame,
+                             base_min_excursion_m=base_min_excursion_m, base_max_fraction=base_max_fraction),
                frozen="joint type, axis, hinge point, reference frame and the parent's q / sigma are NOT changed")
     if len(overlap_t) < 3:
         return dict(status="NO_OVERLAP", report=dict(rep, reason="fewer than 3 parent frames in the extension range"),
@@ -184,19 +304,50 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
     if rms > tol:
         return dict(status="INCONSISTENT_WITH_AUTHORITY", report=dict(rep, reason=f"rms difference {rms:.4g} > {tol:.4g} "
                     "on the overlap: the extension does not reproduce the frozen joint's q"), authority=None)
-    # ---- 5. extended authority: parent values on parent frames, measured values elsewhere
+    # ---- 6. base frame (q relative to the base) -- decided before writing anything
+    ref_src = int(src_auth[auth.reference_time_index])
+    par = auth_idx_of_t >= 0
+    bf = dict(applied=False, report=dict(status="DISABLED", applied=False))
+    if base_frame:
+        t_ref = int(np.flatnonzero(src_full == ref_src)[0]) if np.any(src_full == ref_src) else None
+        q_w_gauged = np.where(np.isfinite(q_ext), q_ext - offset, np.nan)
+        q_w_gauged[par] = np.where(qv[auth_idx_of_t[par]], np.asarray(auth.q, float)[auth_idx_of_t[par]],
+                                   q_w_gauged[par])
+        bf = base_frame_q(auth, obs, sel, q_w_gauged, t_ref, ok_ov, tau_m=tau_m, min_points=min_points,
+                          min_obs=min_overlap_obs, min_excursion_m=base_min_excursion_m, max_fraction=base_max_fraction)
+    rep["base_frame"] = bf["report"]
+    # ---- 5. extended authority: parent values on parent frames, measured values elsewhere (world q), or the
+    #         base-frame q on every frame (step 6)
     keep = np.isfinite(q_ext) | (auth_idx_of_t >= 0)
     q_new = np.where(np.isfinite(q_ext), q_ext - offset, 0.0)
     s_new = np.where(np.isfinite(s_ext), s_ext * infl, np.nan)
     valid = np.isfinite(q_ext)
     source = np.full(T, "extension", dtype="U16")
-    par = auth_idx_of_t >= 0
     q_new[par] = np.asarray(auth.q, float)[auth_idx_of_t[par]]
     valid[par] = qv[auth_idx_of_t[par]]
     if auth.q_sigma is not None:
         s_new[par] = np.asarray(auth.q_sigma, float)[auth_idx_of_t[par]]
     source[par] = "parent"
-    ref_src = int(src_auth[auth.reference_time_index])
+    if bf["applied"]:
+        qb, sb = bf["q"], bf["sigma"]
+        t_ref = int(np.flatnonzero(src_full == ref_src)[0])
+        q_ref_parent = float(np.asarray(auth.q, float)[auth.reference_time_index])
+        ovb = ok_ov[np.isfinite(qb[ok_ov])]
+        off_b = (float(qb[t_ref]) - q_ref_parent if np.isfinite(qb[t_ref]) else
+                 float(np.median(qb[ovb] - np.asarray(auth.q, float)[auth_idx_of_t[ovb]])))
+        fin = np.isfinite(qb)
+        d_par = qb[ovb] - off_b - np.asarray(auth.q, float)[auth_idx_of_t[ovb]]
+        rep["base_frame"].update(gauge_offset=off_b, n_frames_base_frame=int(fin.sum()),
+                                 parent_frames_without_base_q=int((par & ~fin).sum()),
+                                 q_change_vs_parent_on_overlap=dict(
+                                     rms=float(np.sqrt(np.mean(d_par ** 2))) if len(d_par) else None,
+                                     max_abs=float(np.max(np.abs(d_par))) if len(d_par) else None,
+                                     parent_q_range=rng))
+        q_new = np.where(fin, qb - off_b, q_new)
+        s_new = np.where(fin, sb * infl, s_new)
+        valid = np.where(fin, True, valid)
+        source = np.where(fin, "base_frame", source)
+        keep = keep | fin
     sel_t = np.flatnonzero(keep)
     ref_new = int(np.flatnonzero(src_full[sel_t] == ref_src)[0])
     s_fill = float(np.nanmedian(s_new[sel_t])) if np.isfinite(s_new[sel_t]).any() else 1e-3
@@ -211,7 +362,11 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
         derived_from=dict(kind="FROZEN_JOINT_Q_EXTENSION", parent_authority_id=rep["parent_authority_id"],
                           observations=sources,
                           n_parent_frames=int(par.sum()), n_extension_frames=int((keep & ~par).sum()),
-                          sigma_inflation_from_overlap=infl, gauge_offset=offset),
+                          sigma_inflation_from_overlap=infl, gauge_offset=offset,
+                          q_frame=("BASE (part pose relative to the nudged base, every frame)" if bf["applied"]
+                                   else "WORLD (fixed base)"),
+                          base_frame={k: v for k, v in bf["report"].items()
+                                      if k not in ("per_frame_translation_m", "per_frame_rotation_deg")}),
         parent_authority_id=rep["parent_authority_id"], version=int(auth.version) + 1, world_frame=auth.world_frame)
     new.validate()
     rep["result"] = dict(n_frames=int(len(sel_t)), n_valid=int(new.q_valid.sum()),

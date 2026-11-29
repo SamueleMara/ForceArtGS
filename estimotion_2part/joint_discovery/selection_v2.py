@@ -203,7 +203,8 @@ def run_selection_v2(obs, calibs, cfg, out_dir, *, scene=None, fit_tr=None, part
                                             max_disp_mm=round(1000 * float(support["max_disp_m"][i]), 2),
                                             robust_disp_mm=round(1000 * float(np.nan_to_num(support["robust_disp_m"][i])), 2))
                                        for i in range(train.n_tracks)])
-    write_json(sd / "conflict_report.json", dict(counts=support["counts"], rule=support["rule"], consistency=cons))
+    write_json(sd / "conflict_report.json", dict(counts=support["counts"], rule=support["rule"], consistency=cons,
+                                                  base_compensation=support.get("base_compensation")))
     write_json(out / "assembly" / "attachment_evidence.json", dict(assembly, interface_points=att.get("points")))
     mc = out / "model_comparison"
     write_json(mc / "prediction_separation.json", sep)

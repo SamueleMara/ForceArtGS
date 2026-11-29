@@ -62,7 +62,8 @@ def make_scene(kind="revolute", seed=0, T=12, n_static=140, n_moving=60, sigma_p
                hinge_offset=None, axis=None, cameras=("cam_001", "cam_002"), disjoint_moving_cameras=False,
                base_only_camera=None, late_tracks_fraction=0.0, fps=10.0, camera_depth_bias_m=None,
                moving_depth_bias_m=None, wrong_surface_fraction=None, wrong_surface_offset_m=(0.03, 0.08),
-               flag_wrong_surface_as_edge=False, lid_size=None, extra_rigid_group=None) -> SyntheticScene:
+               flag_wrong_surface_as_edge=False, lid_size=None, extra_rigid_group=None,
+               base_drift=None) -> SyntheticScene:
     """Static base + one moving part observed by fixed calibrated cameras.
 
     ``disjoint_moving_cameras`` gives each camera a different half of the moving points;
@@ -75,7 +76,9 @@ def make_scene(kind="revolute", seed=0, T=12, n_static=140, n_moving=60, sigma_p
     ``wrong_surface_fraction`` {cam: f} fraction of moving-part depth samples replaced by a surface
     ``wrong_surface_offset_m`` behind (silhouette / wrong-surface association).
     ``extra_rigid_group`` dict(n, center, size, axis, max_angle_deg, translation): a SECOND rigidly moving point set
-    (e.g. a rotating gripper) rotating about its own centre while translating; None (default) = unchanged scene."""
+    (e.g. a rotating gripper) rotating about its own centre while translating; None (default) = unchanged scene.
+    ``base_drift`` dict(translation, rotation_deg, axis, center): the WHOLE object (base + part) is nudged rigidly by
+    the push with the same smooth profile (a box sliding a few mm on its support); None (default) = fixed base."""
     rng = np.random.default_rng(seed)
     base = box_surface(rng, [0, 0, 0.05], [0.3, 0.2, 0.1], n_static)
     if kind == "revolute":
@@ -102,6 +105,14 @@ def make_scene(kind="revolute", seed=0, T=12, n_static=140, n_moving=60, sigma_p
             out.append(apply_joint("revolute", normalize(np.asarray(g["axis"], float)), c, np.array([ang]), x[None])[0]
                        + prof[k] * np.asarray(g["translation"], float))
         return np.stack(out)
+
+    def drift(Xt):
+        g = base_drift
+        c = np.asarray(g.get("center", [0.0, 0.0, 0.05]), float)
+        ang = np.radians(float(g.get("rotation_deg", 0.0))) * prof
+        Xd = np.stack([apply_joint("revolute", normalize(np.asarray(g.get("axis", [0, 0, 1]), float)), c, np.array([a]),
+                                   x[None])[0] for a, x in zip(ang, Xt)])
+        return Xd + prof[:, None] * np.asarray(g.get("translation", [0.0, 0.0, 0.0]), float)
     X = np.concatenate([base, lid])
     moving = np.r_[np.zeros(len(base), bool), np.ones(len(lid), bool)]
     extra = np.zeros(len(X), bool)
@@ -138,6 +149,8 @@ def make_scene(kind="revolute", seed=0, T=12, n_static=140, n_moving=60, sigma_p
                 Xt = extra_traj(X[j])
             else:
                 Xt = apply_joint(kind, u, o, q, np.repeat(X[j][None], T, 0)) if moving[j] else np.repeat(X[j][None], T, 0)
+            if base_drift:
+                Xt = drift(Xt)
             xc = (Xt - cal.T_WC[:3, 3]) @ cal.T_WC[:3, :3]
             z = xc[:, 2]
             uv = np.stack([cal.K[0, 0] * xc[:, 0] / z + cal.K[0, 2], cal.K[1, 1] * xc[:, 1] / z + cal.K[1, 2]], 1)

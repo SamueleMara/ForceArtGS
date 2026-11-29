@@ -143,7 +143,8 @@ def run_pairs(object_id: str, episodes: dict, method: str, cfg: dict, out: Path,
             else:
                 cell.update(status="OK", scope=sc["primary"], coverage=sc["coverage"],
                             metrics={k: v for k, v in prim.items() if not isinstance(v, (dict, list))},
-                            M=model.M, c=model.c, chosen_method=model.chosen_method,
+                            M=model.M, c=model.c, Td=float(model.params.get("dynamic_effort", 0.0)),
+                            friction_law=model.friction_mode, chosen_method=model.chosen_method,
                             duration_s=prim.get("duration_s"), ref_kind=rec["ref_kind"],
                             parity=parity.get("status") if i == j else None)
             res = MX.residual_arrays(h.t_s, h.q_ref, roll["q_sim"], q_sigma=h.q_sigma,

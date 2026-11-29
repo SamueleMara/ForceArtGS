@@ -18,7 +18,15 @@ Friction modes (``friction_mode``):
   * ``frictionless``             : no passive term at all (native PhysX integration of inertia + gravity + input);
   * ``external_effort_surrogate``: an EXPLICIT input  -c v - Td sat(v / v_eps), v_eps = Td dt / I_eff  (the velocity
     change one step of Coulomb friction produces; the saturation stops step-to-step chatter through v = 0).  It is
-    NOT PhysX joint friction, has no stiction branch and never certifies native parity.
+    NOT PhysX joint friction, has no stiction branch and never certifies native parity.  Explicit damping is only
+    stable for c dt / I_eff < 2 (a numerical limit of the step, not physics).
+  * ``exact_stick_slip``         : the PHYSICAL 1-DoF law  I q'' = Q - c q' - f,  f = Td sign(q') while sliding,
+    |f| <= Ts = Td + static_excess while stuck (q' = 0 stays 0 until |Q| > Ts).  Each engine step solves this ODE
+    EXACTLY over dt under the ZOH input (exponential viscous decay, Coulomb deceleration, the instant q' reaches 0 and
+    the stick test there), then applies through ``set_qf`` the generalized force that makes PhysX land on that
+    velocity: Q_applied = I_engine (v_next - v) / dt.  I_engine is MEASURED from the engine (one unit-effort probe
+    step), so the law does not depend on an analytic inertia.  Unconditionally stable for any c, Td (no c dt / I cap).
+    Gravity must be zero (the simplified model); a gravity load would have to enter the stick test.
 """
 import json
 import sys
@@ -30,6 +38,46 @@ MARK = "@@G10@@ "
 
 def _zoh_index(tf, t):
     return int(np.searchsorted(tf, t + 1e-12, side="right") - 1)
+
+
+MODES = ("frictionless", "external_effort_surrogate", "exact_stick_slip")
+
+
+def _slide(v0, s, F, I, c, Td, tau):
+    """Sliding phase with fixed friction direction s: I v' = F - c v - Td s from v0 over tau (arrays, float64).
+    Returns (v(tau), t_zero): t_zero = time v reaches 0 (inf when it does not decelerate through 0)."""
+    a = (F - Td * s) / I
+    lam = c / I
+    lin = lam * tau < 1e-9
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        e = np.exp(-lam * tau)
+        v_exp = v0 * e + a * np.where(lin, tau, -np.expm1(-lam * tau) / np.where(lin, 1.0, lam))
+        v_lin = v0 + a * tau
+        v_end = np.where(lin, v_lin, v_exp)
+        decel = s * a < 0                                   # net force opposes the motion
+        vinf = a / np.where(lin, 1.0, lam)                   # terminal velocity (sign -s when decelerating through 0)
+        t_exp = np.log(np.maximum((v0 - vinf) / np.where(vinf == 0, -1e-300, -vinf), 1.0)) / np.where(lin, 1.0, lam)
+        t_lin = -v0 / np.where(a == 0, np.inf, a)
+        t0 = np.where(lin, t_lin, t_exp)
+    t0 = np.where(decel & (s * v0 > 0), t0, np.inf)
+    return v_end, t0
+
+
+def exact_step(v, F, I, c, Td, Ts, dt, v_rest=1e-7):
+    """Velocity after one step of I v' = F - c v - f with Coulomb friction + stiction, F constant over dt (ZOH).
+    Vectorized over candidates (all arguments broadcast). Exact: no explicit-damping stability limit."""
+    v, F, I, c, Td, Ts = (np.asarray(x, float) for x in (v, F, I, c, Td, Ts))
+    v, F, I, c, Td, Ts = np.broadcast_arrays(v, F, I, c, Td, Ts)
+    rest = np.abs(v) <= v_rest
+    stick0 = rest & (np.abs(F) <= Ts)
+    s = np.where(rest, np.sign(F), np.sign(v))
+    v0 = np.where(rest, 0.0, v)
+    tau = np.full(v.shape, float(dt))
+    v1, t0 = _slide(v0, s, F, I, c, Td, tau)
+    crossed = ~stick0 & (t0 < tau)
+    stick1 = crossed & (np.abs(F) <= Ts)                     # reached v = 0 inside the step and the load cannot break it
+    v2, _ = _slide(np.zeros(v.shape), np.sign(F), F, I, c, Td, np.where(crossed, tau - np.minimum(t0, tau), 0.0))
+    return np.where(stick0 | stick1, 0.0, np.where(crossed, v2, v1))
 
 
 NATIVE_FRICTION_API = ("set_static_friction_effort", "set_dynamic_friction_effort", "set_viscous_friction_coefficient",
@@ -78,14 +126,19 @@ def run_request(r):
     if not dt > 0:
         raise ValueError("timestep must be > 0")
     mode = r["friction_mode"]
-    if mode not in ("frictionless", "external_effort_surrogate"):
+    if mode not in MODES:
         raise ValueError(f"friction_mode {mode!r}")
     c, Td = float(r.get("viscous", 0.0)), float(r.get("dynamic_effort", 0.0))
+    Ts = max(Td, float(r.get("static_effort", Td) or Td))
     if mode == "frictionless" and (c != 0.0 or Td != 0.0):
         raise ValueError("frictionless mode with nonzero friction")
+    if c < 0 or Td < 0:
+        raise ValueError("viscous / Coulomb coefficients must be >= 0 (dissipative)")
     I_eff = float(r.get("effective_inertia") or 0.0)
-    if Td > 0 and not I_eff > 0:
+    if mode == "external_effort_surrogate" and Td > 0 and not I_eff > 0:
         raise ValueError("Coulomb surrogate needs the effective joint inertia (velocity regularisation)")
+    if mode == "exact_stick_slip" and np.any(np.asarray(r["gravity"], float) != 0):
+        raise ValueError("exact_stick_slip: gravity must be zero (a gravity load is not in the stick test)")
     cfg = px.PhysxSceneConfig()
     cfg.gravity = np.asarray(r["gravity"], np.float32)
     if r.get("enhanced_determinism", True):
@@ -155,9 +208,21 @@ def run_request(r):
         raise ValueError("effort timeline / levels mismatch")
     if _zoh_index(tf, t0) < 0:
         raise ValueError("effort starts after t0 (no extrapolation)")
+    I_engine = None
+    if mode == "exact_stick_slip":                       # joint inertia AS THE ENGINE INTEGRATES IT: unit-effort probe
+        art.set_qpos(np.array([float(r["q0"])], np.float32))
+        art.set_qvel(np.array([0.0], np.float32))
+        art.set_qf(np.array([1.0], np.float32))
+        scene.step()
+        dv = float(art.get_qvel()[0])
+        if not dv > 0:
+            raise RuntimeError(f"inertia probe: unit effort produced dv = {dv}")
+        I_engine = dt / dv
+        rb["engine_measured_inertia"] = I_engine
+        rb["effective_inertia_given"] = I_eff or None
     art.set_qpos(np.array([float(r["q0"])], np.float32))
     art.set_qvel(np.array([float(r["v0"])], np.float32))
-    v_eps = Td * dt / I_eff if Td > 0 else 0.0
+    v_eps = Td * dt / I_eff if (Td > 0 and mode == "external_effort_surrogate") else 0.0
     nq = len(tq)
     q, v = np.empty(nq), np.empty(nq)
     J_ext, J_fric = np.empty(nq), np.empty(nq)
@@ -179,6 +244,10 @@ def run_request(r):
             Qf = -c * vel
             if Td > 0:
                 Qf -= Td * max(-1.0, min(1.0, vel / v_eps))
+        elif mode == "exact_stick_slip":
+            vel = float(art.get_qvel()[0])
+            v_next = float(exact_step(vel, Qe, I_engine, c, Td, Ts, dt))
+            Qf = I_engine * (v_next - vel) / dt - Qe        # the passive (viscous + Coulomb / stiction) effort
         art.set_qf(np.array([Qe + Qf], np.float32))
         scene.step()
         n_contacts += len(scene.physx_system.get_contacts())
@@ -189,8 +258,13 @@ def run_request(r):
                 external_impulse=J_ext.tolist(), friction_impulse=J_fric.tolist(),
                 engine_defaults_as_loaded=loaded, readback=rb, n_contacts=int(n_contacts),
                 moving_link_sleeping_at_end=bool(ml.sleeping) if hasattr(ml, "sleeping") else None,
-                runtime_semantics=("EXPLICIT_FRICTION_SURROGATE_NOT_NATIVE" if mode == "external_effort_surrogate"
-                                   else "FRICTIONLESS_NATIVE_PHYSX"))
+                runtime_semantics=SEMANTICS[mode], static_effort=Ts if mode == "exact_stick_slip" else None)
+
+
+SEMANTICS = dict(frictionless="FRICTIONLESS_NATIVE_PHYSX",
+                 external_effort_surrogate="EXPLICIT_FRICTION_SURROGATE_NOT_NATIVE",
+                 exact_stick_slip="EXACT_STICK_SLIP_ZOH (viscous + Coulomb with stiction solved exactly per step, "
+                                  "applied with set_qf at the engine-measured inertia)")
 
 
 def run_batch_gpu(r):
@@ -203,8 +277,10 @@ def run_batch_gpu(r):
     import torch
     dt = float(r["timestep"])
     mode = r["friction_mode"]
-    if mode not in ("frictionless", "external_effort_surrogate"):
+    if mode not in MODES:
         raise ValueError(f"friction_mode {mode!r}")
+    if mode == "exact_stick_slip" and np.any(np.asarray(r["gravity"], float) != 0):
+        raise ValueError("exact_stick_slip: gravity must be zero (a gravity load is not in the stick test)")
     cands = r["candidates"]
     n_c = len(cands)
     if n_c == 0:
@@ -212,9 +288,12 @@ def run_batch_gpu(r):
     c = np.array([float(k.get("viscous", 0.0)) for k in cands])
     Td = np.array([float(k.get("dynamic_effort", 0.0)) for k in cands])
     I_eff = np.array([float(k.get("effective_inertia") or 0.0) for k in cands])
+    Ts = np.maximum(Td, np.array([float(k.get("static_effort", 0.0) or 0.0) for k in cands]))
     if mode == "frictionless" and (np.any(c != 0) or np.any(Td != 0)):
         raise ValueError("frictionless mode with nonzero friction")
-    if np.any((Td > 0) & ~(I_eff > 0)):
+    if np.any(c < 0) or np.any(Td < 0):
+        raise ValueError("viscous / Coulomb coefficients must be >= 0 (dissipative)")
+    if mode == "external_effort_surrogate" and np.any((Td > 0) & ~(I_eff > 0)):
         raise ValueError("Coulomb surrogate needs the effective joint inertia")
     px.enable_gpu()
     cfg = px.PhysxSceneConfig()
@@ -295,6 +374,24 @@ def run_batch_gpu(r):
     lev = np.asarray(r.get("effort_levels", [0.0]), float)
     if len(tf) != len(lev) or len(tf) == 0 or _zoh_index(tf, t0) < 0:
         raise ValueError("effort timeline invalid or starts after t0 (no extrapolation)")
+    I_engine = None
+    if mode == "exact_stick_slip":                       # per-candidate inertia as the engine integrates it (probe)
+        qpos[:, 0] = float(r["q0"])
+        qvel[:, 0] = 0.0
+        sysg.gpu_apply_articulation_qpos()
+        sysg.gpu_apply_articulation_qvel()
+        sysg.gpu_update_articulation_kinematics()
+        qf[:, 0] = 1.0
+        sysg.gpu_apply_articulation_qf()
+        sysg.step()
+        sysg.gpu_fetch_articulation_qvel()
+        dv = qvel[:, 0].double().cpu().numpy()
+        if not np.all(dv > 0):
+            raise RuntimeError(f"inertia probe: unit effort produced dv <= 0 for candidates {np.flatnonzero(dv <= 0)}")
+        I_engine = dt / dv
+        for i, rb in enumerate(rbs):
+            rb["engine_measured_inertia"] = float(I_engine[i])
+            rb["effective_inertia_given"] = float(I_eff[i]) or None
     qpos[:, 0] = float(r["q0"])
     qvel[:, 0] = float(r["v0"])
     sysg.gpu_apply_articulation_qpos()
@@ -302,8 +399,10 @@ def run_batch_gpu(r):
     sysg.gpu_update_articulation_kinematics()
     c_t = torch.tensor(c, dtype=torch.float32, device=dev)
     Td_t = torch.tensor(Td, dtype=torch.float32, device=dev)
-    veps = torch.tensor(np.where(Td > 0, Td * dt / np.maximum(I_eff, 1e-30), 1.0), dtype=torch.float32, device=dev)
-    fric = mode == "external_effort_surrogate"
+    veps = torch.tensor(np.where((Td > 0) & (I_eff > 0), Td * dt / np.maximum(I_eff, 1e-30), 1.0),
+                        dtype=torch.float32, device=dev)
+    fric = mode != "frictionless"
+    exact = mode == "exact_stick_slip"
     nq = len(tq)
     Q, V = np.empty((n_c, nq)), np.empty((n_c, nq))
     Je, Jf = np.zeros((n_c, nq)), np.zeros((n_c, nq))
@@ -325,7 +424,11 @@ def run_batch_gpu(r):
             break
         t = t0 + n * dt
         Qe = float(lev[_zoh_index(tf, t)])
-        if fric:
+        if exact:
+            vn = qvel[:, 0].double().cpu().numpy()
+            v_next = exact_step(vn, Qe, I_engine, c, Td, Ts, dt)
+            Qf = torch.tensor(I_engine * (v_next - vn) / dt - Qe, dtype=torch.float32, device=dev)
+        elif fric:
             v = qvel[:, 0]
             Qf = -c_t * v - Td_t * torch.clamp(v / veps, -1.0, 1.0)
         else:
@@ -338,10 +441,11 @@ def run_batch_gpu(r):
     return dict(sapien_version=sapien.__version__, backend="PhysX GPU (sapien.physx.PhysxGpuSystem, CUDA)",
                 device=str(dev), n_candidates=n_c, q=Q.tolist(), qdot=V.tolist(), timestep=dt,
                 n_steps=int(steps[-1]), gravity=list(map(float, cfg.gravity)), friction_mode=mode,
-                v_eps=[float(x) if t_ > 0 else 0.0 for x, t_ in zip(veps.cpu().numpy(), Td)],
+                v_eps=[float(x) if (t_ > 0 and not exact) else 0.0 for x, t_ in zip(veps.cpu().numpy(), Td)],
+                static_effort=Ts.tolist() if exact else None,
                 external_impulse=Je.tolist(), friction_impulse=Jf.tolist(), engine_defaults_as_loaded=loaded,
                 readback=rbs, n_contacts=0, contact_note="no collision shapes on any link (checked per candidate)",
-                runtime_semantics=("EXPLICIT_FRICTION_SURROGATE_NOT_NATIVE" if fric else "FRICTIONLESS_NATIVE_PHYSX"))
+                runtime_semantics=SEMANTICS[mode])
 
 
 def serve():

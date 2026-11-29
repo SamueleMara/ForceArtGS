@@ -9,9 +9,11 @@ row, unmasked; q0 / qT plateau anchors; v0 = vT = 0 declared) is consumed by EVE
   B10 G10 + terminal-speed loss (V1) with the same starts / budget
   C0 historical contact-masked input + original G10 (archival behaviour)
 
-The model is the existing simplified G10 model (configs/g9_real/physx_behavioral_inertia_damping.yaml: gravity zero,
-Coulomb off, explicit viscous surrogate, armature 0) in every row; the final evaluation is always the actual PhysX
-trajectory. Nothing here re-calibrates the sensor, re-tares, classifies contact, fits v0 or zeroes measured effort.
+The model is the simplified G10 model named by physx.use_existing_simplified_config: inertia + viscous damping
+(physx_behavioral_inertia_damping.yaml, explicit surrogate), or inertia + viscous damping + Coulomb friction with
+stiction (physx_behavioral_inertia_damping_coulomb.yaml, exact stick-slip law; model.terms lists coulomb). The analytic
+and PINN rows are two-term (Td = 0) and are replayed in the same engine; the final evaluation is always the actual
+PhysX trajectory. Nothing here re-calibrates the sensor, re-tares, classifies contact, fits v0 or zeroes measured effort.
 """
 from __future__ import annotations
 
@@ -124,7 +126,7 @@ def validate_r2r_config(cfg):
              ("input", "source"): "full_six_axis_tared_wrench",
              ("input", "coordinate_transform"): "existing_known_global_transform", ("input", "native_sampling"): True,
              ("input", "zoh"): True, ("input", "additional_tare"): False, ("input", "contact_mask"): "none",
-             ("model", "gravity"): "zero", ("model", "coulomb"): False, ("model", "bias"): False,
+             ("model", "gravity"): "zero", ("model", "bias"): False,
              ("model", "use_same_urdf_mass_geometry_as_g10"): True,
              ("analytical", "svd_scale_columns"): True, ("analytical", "return_signed_unconstrained_estimate"): True,
              ("pinn", "use_full_input"): True, ("pinn", "initial_velocity_nuisance"): False,
@@ -137,9 +139,12 @@ def validate_r2r_config(cfg):
     for (sec, k), v in fixed.items():
         if cfg[sec][k] != v:
             raise R2RConfigError(f"{sec}.{k} must be {v!r} in the rest-to-rest comparison, got {cfg[sec][k]!r}")
-    if list(cfg["model"]["terms"]) != ["inertia", "viscous"]:
-        raise R2RConfigError("model.terms must be [inertia, viscous]: gravity / Coulomb would be a SEPARATE, labelled "
-                             "model for which Eq. (2) does not hold without the known load terms")
+    terms = list(cfg["model"]["terms"])
+    if terms not in (["inertia", "viscous"], ["inertia", "viscous", "coulomb"]):
+        raise R2RConfigError("model.terms must be [inertia, viscous] or [inertia, viscous, coulomb] (Coulomb with "
+                             "stiction: a SEPARATE, labelled G10 model; the analytic / PINN rows stay two-term)")
+    if bool(cfg["model"]["coulomb"]) != ("coulomb" in terms):
+        raise R2RConfigError("model.coulomb must be true exactly when model.terms lists coulomb")
     if float(cfg["model"]["armature"]) != 0.0:
         raise R2RConfigError("model.armature must be 0 (same as the simplified G10 model)")
     e = cfg["episode"]
@@ -246,8 +251,13 @@ def run(run_root, scene, *, config=None, robot_archive=None, contact_segments=No
         raise SystemExit("rest-to-rest config has enabled: false")
     wpath = cfg["physx"]["use_existing_simplified_config"]
     wcfg = load_wrench_config(wpath, quick=quick)
-    if wcfg["physics"]["gravity"] != "zero" or wcfg["physics"]["coulomb_friction"] != "off":
-        raise R2RConfigError(f"{wpath}: not the inertia + damping model (gravity zero, Coulomb off)")
+    coul = bool(cfg["model"]["coulomb"])
+    if wcfg["physics"]["gravity"] != "zero" or wcfg["physics"]["coulomb_friction"] != ("fitted" if coul else "off"):
+        raise R2RConfigError(f"{wpath}: not the {model_label(cfg)} model (gravity zero, Coulomb "
+                             f"{'fitted' if coul else 'off'})")
+    if coul and wcfg["physics"]["friction_mode"] != "exact_stick_slip":
+        raise R2RConfigError(f"{wpath}: the Coulomb model needs friction_mode exact_stick_slip (stiction is part of "
+                             "the law; the explicit surrogate has none)")
     if (wcfg["physics"]["engine"] != cfg["physx"]["engine"] or
             float(wcfg["physics"]["timestep_s"]) != float(cfg["physx"]["timestep_s"])):
         raise R2RConfigError(f"physx.engine / timestep_s must equal {wpath} (identical physics for every row)")
@@ -274,8 +284,8 @@ def run(run_root, scene, *, config=None, robot_archive=None, contact_segments=No
         _write(out / "source_hashes.json", hashes)
         _write(out / "STATUS.json", status)
         _write(out / "manifest.json", dict(status=st, git=git, out=str(out), quick=bool(quick), hashes=hashes,
-                                           engine=cfg["physx"]["engine"], model="inertia + viscous damping (gravity "
-                                           "zero, Coulomb off, armature 0)", budgets=dict(
+                                           engine=cfg["physx"]["engine"], model=model_label(cfg),
+                                           friction_mode=wcfg["physics"]["friction_mode"], budgets=dict(
                                                de_maxiter=wcfg["fitting"]["maxiter"], de_popsize=wcfg["fitting"]["popsize"],
                                                local_max_nfev=wcfg["fitting"]["local_max_nfev"],
                                                pinn=dict(steps_data=cfg["pinn"]["steps_data"],
@@ -377,8 +387,9 @@ def run(run_root, scene, *, config=None, robot_archive=None, contact_segments=No
                key=lambda r: r["physx_rmse_over_sigma"], default=None)
     return finish("COMPARED", f"{len(rows)} rows; best PhysX rmse/sigma {best['physx_rmse_over_sigma']:.3g} ({best['id']})"
                   if best else "no PhysX row", episode=res["episode"], flags=res["flags"],
-                  best_row=None if best is None else {k: best.get(k) for k in ("id", "method", "M", "c",
+                  best_row=None if best is None else {k: best.get(k) for k in ("id", "method", "M", "c", "Td",
                                                                               "physx_rmse_over_sigma", "v_sim_T")},
+                  model=model_label(cfg), friction_mode=wcfg["physics"]["friction_mode"],
                   labels=dict(FIT_TO_DEMONSTRATION=True, PARAMETERS_UNIQUE=None,
                               INDEPENDENT_REAL_ACTION_VALIDATED=False))
 
@@ -717,6 +728,11 @@ def run_physx(ep, fr, cfg, wcfg, fcfg, info, urdf, analytics, pinn, legacy, sigm
         prop = {lab: maps[lab]["physical"] for lab in ("B2_INTEGRAL_SVD_R2R", "B3_ANALYTIC_CONVOLUTION_1D",
                                                        "B5_PINN_HARD_BC_DOUBLE_INTEGRAL")
                 if lab in maps and maps[lab]["status"].startswith("OK")}
+        coul = bool(cfg["model"]["coulomb"])
+        if coul:                                  # stiction warm starts from the load the joint held at rest
+            out["coulomb_rest_load"] = rl = rest_load_start(ep, bounds)
+            base_starts = coulomb_starts(base_starts, rl["Td_start"], bounds)
+            prop = coulomb_starts(prop, rl["Td_start"], bounds)
         fit_specs = []
         if cfg["benchmark"]["include_matched_input_baseline"]:
             fit_specs.append(("B0_G10_BASELINE_STARTS", base_starts, 0.0))
@@ -745,10 +761,13 @@ def run_physx(ep, fr, cfg, wcfg, fcfg, info, urdf, analytics, pinn, legacy, sigm
                                                       "needs the existing segments)")
         out["engine"] = dict(backend=sim.backend_process, pipeline=("PhysX GPU (batched)" if gpu else "PhysX CPU"),
                              timestep=sim.dt, gravity=[0.0, 0.0, 0.0], friction_mode=wcfg["physics"]["friction_mode"],
-                             friction_realization="EXPLICIT_FRICTION_SURROGATE_NOT_NATIVE (joint effort -c v; Td = 0)",
-                             coulomb="OFF (Td = 0, not searched)", armature=bounds["armature"][0],
-                             static_excess=0.0, capabilities=caps,
-                             model="inertia + viscous damping (gravity zero, Coulomb off)")
+                             friction_realization=(
+                                 "EXACT_STICK_SLIP_ZOH (viscous + Coulomb with stiction solved exactly per 1 ms step; "
+                                 "no c dt / M stability limit)" if wcfg["physics"]["friction_mode"] == "exact_stick_slip"
+                                 else "EXPLICIT_FRICTION_SURROGATE_NOT_NATIVE (joint effort -c v; Td = 0)"),
+                             coulomb=("FITTED (Td: sliding level = static level, stiction while |Q| <= Td)" if coul
+                                      else "OFF (Td = 0, not searched)"), armature=bounds["armature"][0],
+                             static_excess=0.0, capabilities=caps, model=model_label(cfg))
     finally:
         sim.close()
     return out
@@ -768,7 +787,8 @@ def _one_fit(sim, ep, pe, fcfg, bounds, starts, w, s_vT, floor, delta, out, lab,
     p = fit["_params"]
     r = roll(p, pe)
     row = dict(status="FITTED", starts=list(starts), warm_start_used=fit["warm_start_used"], params=p.__dict__,
-               M=float(p.rho_scale * fit_axis(sim)), c=float(p.viscous), objective=fit["best"]["objective"],
+               M=float(p.rho_scale * fit_axis(sim)), c=float(p.viscous), Td=float(p.dynamic_effort),
+               objective=fit["best"]["objective"],
                objective_kind=("V1 = position + %g x huber(qdot(T) / sigma_vT)" % w) if w > 0 else "V0 position only",
                metrics=physx_metrics(r, pe, ep, floor, s_vT), at_bound=fit["at_bound"],
                n_engine_rollouts=int(roll.n_engine_calls), n_gpu_batches=int(roll.n_batches),
@@ -792,6 +812,38 @@ def _one_fit(sim, ep, pe, fcfg, bounds, starts, w, s_vT, floor, delta, out, lab,
 
 def fit_axis(sim):
     return float(sim.axis["axis_inertia"])
+
+
+def model_label(cfg) -> str:
+    return ("inertia + viscous damping + Coulomb friction with stiction (gravity zero, armature 0)"
+            if cfg["model"]["coulomb"] else "inertia + viscous damping (gravity zero, Coulomb off, armature 0)")
+
+
+def rest_load_start(ep, bounds) -> dict:
+    """Coulomb warm start from the rest plateaus: the joint stayed at rest while the robot held a load Q_rest, so the
+    static friction level is >= |Q_rest| (with static = sliding level Td, Td >= |Q_rest|). Evidence + start only:
+    the fit decides Td. No significant load at rest -> start at 0 (the two-term starts)."""
+    load = (ep.endpoint_evidence or {}).get("stationary_load") or {}
+    rows = {k: dict(mean_Q=v.get("mean_Q"), se=v.get("se"), status=v.get("status")) for k, v in load.items()}
+    sig = [abs(float(v["mean_Q"])) for v in load.values()
+           if v.get("status") == "UNMODELED_STATIONARY_LOAD" and v.get("mean_Q") is not None]
+    hi = float(bounds["dynamic_effort"][1])
+    td = min(max(sig), hi) if sig else 0.0
+    return dict(Td_start=td, plateaus=rows,
+                rule="Td_start = max |mean Q| over the rest plateaus with a significant held load (a stuck joint "
+                     "needs static friction >= the held load); 0 when none is significant")
+
+
+def coulomb_starts(starts: dict, td: float, bounds) -> dict:
+    """Each start (Td = 0) plus its copy at the rest-load Td (when td > 0)."""
+    if not td > 0:
+        return dict(starts)
+    from .behavioral_fit import params_from, vec
+    out = dict(starts)
+    for lab, p in starts.items():
+        v = vec(p)
+        out[f"{lab}+coulomb_rest_load"] = params_from(dict(v, dynamic_effort=float(td)))
+    return out
 
 
 def _c0(sim, ep, fr, wcfg, fcfg, bounds, starts, segs, s_vT, floor, delta, out, log=print) -> dict:
@@ -820,7 +872,7 @@ def _c0(sim, ep, fr, wcfg, fcfg, bounds, starts, segs, s_vT, floor, delta, out, 
     out["C0_masked_input"] = dict(t=np.asarray(fr.t_s).tolist(), Q_masked=Qm.tolist())
     return dict(status="FITTED", input_policy="C0_HISTORICAL_CONTACT_MASKED (zero outside the existing segments)",
                 window=dict(t0=ep0.t0_s, t_end=float(ep0.t_q_s[-1]), n_q=int(len(ep0.t_q_s)), segments=segs),
-                params=p.__dict__, M=float(p.rho_scale * fit_axis(sim)), c=float(p.viscous),
+                params=p.__dict__, M=float(p.rho_scale * fit_axis(sim)), c=float(p.viscous), Td=float(p.dynamic_effort),
                 metrics_on_own_window=fit["best"]["metrics"], objective_on_own_window=fit["best"]["objective"],
                 metrics_on_C1_episode=physx_metrics(r1, pe1, ep, floor, s_vT),
                 n_engine_rollouts=int(roll.n_engine_calls), runtime_s=time.time() - t0,

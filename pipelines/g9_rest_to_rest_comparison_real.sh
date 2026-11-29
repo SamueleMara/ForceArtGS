@@ -18,7 +18,7 @@ REAL="${FORCEARTGS_REAL_ROOT:-/media/samuelemara/Extreme SSD/Samuele/Backup_09_1
 SEGDIR="${FORCEARTGS_CONTACT_DIR:-configs/contact_intervals}"
 DISC_ROOT="${DISC_ROOT:-/media/samuelemara/Extreme SSD/Samuele/results_17_11_26/overnight_real/joint}"
 SCENES="${SCENES:-final_red_fridge_episode_000000 final_orange_suitecase_episode_000000 final_black_box_episode_000000 final_robot_dog_episode_000000 white_drawer_20261021_161154_episode_000000}"
-R2R_CONFIG="${R2R_CONFIG:-configs/g9_real/rest_to_rest_compare.yaml}"
+R2R_CONFIG="${R2R_CONFIG:-configs/g9_real/rest_to_rest_compare_coulomb.yaml}"   # two-term model: configs/g9_real/rest_to_rest_compare.yaml
 LOG="${OUT_BASE:-$RUNS}/g9_rest_to_rest_compare_batch.log"
 mkdir -p "$(dirname "$LOG")"
 log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }

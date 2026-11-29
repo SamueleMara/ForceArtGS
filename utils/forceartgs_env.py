@@ -22,6 +22,22 @@ DROP = {"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "LD_PRELO
 SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
 
 
+FORCEARTGS_PY = Path(os.environ.get("FORCEARTGS_PYTHON") or Path.home() / "miniconda3/envs/forceartgs/bin/python")
+
+
+def reexec_in_forceartgs() -> None:
+    """One repo, one env: an entry point started by any other interpreter (e.g. a bare `python` in conda base)
+    replaces itself with the forceartgs interpreter, same argv. No-op when already there."""
+    if Path(sys.executable).resolve() == FORCEARTGS_PY.resolve() or Path(sys.prefix).name == "forceartgs":
+        return                                     # already the forceartgs env (also one at another path, e.g. a server)
+    if not FORCEARTGS_PY.is_file():
+        sys.exit(f"forceartgs interpreter not found at {FORCEARTGS_PY} (create it: envs/create_forceartgs_env.sh)")
+    sys.stderr.write(f"[forceartgs] {sys.executable} is not the forceartgs env: re-running with {FORCEARTGS_PY}\n")
+    sys.stderr.flush()
+    args = list(getattr(sys, "orig_argv", [sys.executable, *sys.argv])[1:])   # keeps `-m pkg.module`
+    os.execv(str(FORCEARTGS_PY), [str(FORCEARTGS_PY), *args])
+
+
 def clean_env(base=None) -> dict:
     env = {k: v for k, v in dict(os.environ if base is None else base).items()
            if k not in DROP and not k.startswith(DROP_PREFIXES)}

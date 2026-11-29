@@ -24,6 +24,10 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from utils.forceartgs_env import FORCEARTGS_PY, reexec_in_forceartgs  # noqa: E402
 
 
 def suspended_seconds() -> float:
@@ -61,6 +65,8 @@ def main(argv=None) -> int:
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     if not cmd:
         ap.error("no command given (use: suspend_resilient.py -- <command> ...)")
+    if Path(cmd[0]).name in ("python", "python3"):              # one repo, one env: a bare python = forceartgs
+        cmd = [str(FORCEARTGS_PY), *cmd[1:]]
 
     state = {"child": None, "simulate": False, "quit": None}
 
@@ -107,4 +113,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    reexec_in_forceartgs()
     sys.exit(main())

@@ -67,7 +67,11 @@ class TrainModel:
         d.update(axis_B=self.axis_B.tolist(), origin_B=None if self.origin_B is None else self.origin_B.tolist(),
                  M_units="kg m^2 (axis inertia)" if self.joint_type == "revolute" else "kg",
                  c_units="N m s/rad" if self.joint_type == "revolute" else "N s/m",
-                 gravity="zero", coulomb="off", armature=self.params.get("armature", 0.0))
+                 gravity="zero", armature=self.params.get("armature", 0.0),
+                 Td=float(self.params.get("dynamic_effort", 0.0)),
+                 Td_units="N m" if self.joint_type == "revolute" else "N",
+                 coulomb=("fitted (stiction while |Q| <= Td)" if float(self.params.get("dynamic_effort", 0.0)) > 0
+                          else "off / zero"), friction_law=self.friction_mode)
         return d
 
 

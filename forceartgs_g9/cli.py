@@ -163,7 +163,7 @@ def main(argv=None) -> int:
     rr.add_argument("--synthetic", default=None, choices=("prismatic", "revolute"),
                     help="exact synthetic rest-to-rest benchmark on actual PhysX (truth known); needs --out-root")
     rr.add_argument("--robot-archive", default=None)
-    rr.add_argument("--config", default="configs/g9_real/rest_to_rest_compare.yaml")
+    rr.add_argument("--config", default="configs/g9_real/rest_to_rest_compare_coulomb.yaml")
     rr.add_argument("--contact-segments", default=None, help="existing segments file: used ONLY for the C0 archival "
                     "(historical masked input) control, never for the rest-to-rest episode")
     rr.add_argument("--declared-joint-type", default=None, choices=("revolute", "prismatic"))
@@ -324,4 +324,9 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+    from utils.forceartgs_env import reexec_in_forceartgs
+    reexec_in_forceartgs()                                    # one repo, one env
     sys.exit(main())

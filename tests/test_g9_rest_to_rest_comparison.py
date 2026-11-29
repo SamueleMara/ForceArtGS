@@ -25,7 +25,8 @@ def test_T24_config_is_strict_and_rejects_hidden_resets_tares_and_contact_logic(
     for bad, msg in (({"episode": {"foo": 1}}, "unknown key"), ({"reset_qdot": True}, "banned"),
                      ({"input": {"tare": 0.1}}, "banned"), ({"input": {"contact_mask": "segments"}}, "contact_mask"),
                      ({"experimental_facts": {"continuous_contact": False}}, "experimental_facts"),
-                     ({"model": {"terms": ["inertia", "viscous", "coulomb"]}}, "SEPARATE"),
+                     ({"model": {"terms": ["inertia", "viscous", "coulomb"]}}, "model.coulomb must be true"),
+                     ({"model": {"terms": ["inertia", "gravity"]}}, "model.terms must be"),
                      ({"physx": {"terminal_velocity_loss_weights": [0.1]}}, "contain 0"),
                      ({"pinn": {"initial_velocity_nuisance": True}}, "initial_velocity_nuisance"),
                      ({"episode": {"reject_cropped_moving_start": False}}, "reject_cropped_moving_start")):
