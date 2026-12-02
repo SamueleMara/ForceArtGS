@@ -97,7 +97,7 @@ for ep in "${LIST[@]}"; do
   rc=$?
   IFS=: read -r fa fb fk <<< "$CLIP"
   sel="$(ls -d "$RUNS/${ep}_multiview_cams001-002_i${fa}-${fb}_fall_s${fk}_joint_aware_${BUDGET}" 2>/dev/null)/selection.json"
-  log "$ep exit $rc $( [[ -f "$sel" ]] && "$PY" -c "import json,sys; s=json.load(open(sys.argv[1])); print(s['status'], s.get('selected') or s.get('working_motion_model'))" "$sel")"
+  log "$ep exit $rc $( [[ -f "$sel" ]] && "$PY" -c "import json,sys; s=json.load(open(sys.argv[1])); print('joint', s.get('working_motion_model') or s.get('selected'), '| status', s['status'], '| confidence', s.get('physical_confidence'), '|', (s.get('decision_basis') or '')[:120])" "$sel")"
   if [[ "${G9:-0}" == 1 && $rc == 0 ]]; then
     SCENES="$ep" DIAG_KIN=1 VARIANTS="full viscous_only" bash pipelines/g9_real_exploratory.sh "$RUNS" >> "$LOG" 2>&1
   fi

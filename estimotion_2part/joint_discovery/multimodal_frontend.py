@@ -486,7 +486,9 @@ class Frontend:
         sel = run_selection_v2(obs_v2, self.calibs, self.cfg, acc / "selection", scene=self.scene,
                                fit_tr=st["fit"], partition=self.part, acf=self.acf, test_obs=self.test_obs,
                                robot=robot_tool, legacy=self.legacy, source_files=self.fingerprints, log=self.log,
-                               support_override=st["support"], robot_evidence_override=rob)
+                               support_override=st["support"], robot_evidence_override=rob,
+                               contact_inputs=dict(segments=[g.to_json() for g in self.segments],
+                                                   p_tcp=self.rec.p_tcp_w) if self.robot_ok else None)
         import shutil
         if self.force_conditional:
             p_sel = acc / "selection" / "joint_selection_v2.json"

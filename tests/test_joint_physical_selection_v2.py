@@ -237,7 +237,9 @@ class GateB(unittest.TestCase):
 # =========================================================================== Gate C (selector logic)
 def evidence(rotation_detected=False, axis_ok=False, net=0.0, trans=0.1, tnull=0.005, inconsistent=False, hinge_ok=True,
              hinge_verdict="SUPPORTED", guide=False, implied=20.0, ub=1.0, mdr=1.0, ratio=1.0, n_mov=200,
-             heldout_pref="none", fit_axis=(0, 0, 1)):
+             heldout_pref="none", fit_axis=(0, 0, 1), closure="PASS"):
+    """``closure``: rigid-motion closure of the pooled rotation about the fitted hinge and of both frozen candidates
+    on the held-out blocks (production bundle field ``kinematic_closure``)."""
     rot = dict(rotation_detected=rotation_detected, net_rotation_deg=net, net_rotation_ci95_deg=[net - 2, net + 2],
                rotation_upper_bound_deg=ub, net_centroid_translation_norm_m=trans, per_camera={})
     return dict(
@@ -250,11 +252,17 @@ def evidence(rotation_detected=False, axis_ok=False, net=0.0, trans=0.1, tnull=0
         common_support=dict(counts=dict(M_proposal=n_mov), consistency=dict(inconsistent=inconsistent,
                                                                              inconsistency_flags=["x"] if inconsistent else [])),
         attachment_evidence=dict(hinge_field=dict(status="OK", verdict=hinge_verdict, d10_to_interface_m=0.01),
-                                 hinge_fit=dict(status="OK", verdict=hinge_verdict),
+                                 hinge_fit=dict(status="OK", verdict=hinge_verdict,
+                                                d10_to_interface_m=0.01 if hinge_verdict == "SUPPORTED" else 0.8,
+                                                object_half_diag_m=0.3),
                                  guide=dict(verdict="GUIDE_ALIGNED" if guide else "NO_OBSERVABLE_GUIDE"),
                                  implied=dict(implied_min_rotation_deg=implied)),
         predictive_evidence=dict(separation=dict(status="INDISTINGUISHABLE", median_block_separation_over_sigma=0.3),
-                                 heldout=dict(status="OK", preference=heldout_pref)))
+                                 heldout=dict(status="OK", preference=heldout_pref)),
+        camera_evidence=dict(kinematic_closure=dict(
+            pooled=dict(camera_rotation=dict(verdict=closure),
+                        translation=dict(verdict="FAIL" if (closure == "PASS" and rotation_detected) else "PASS")),
+            candidates=dict(revolute=dict(heldout=dict(verdict=closure)), prismatic=dict(heldout=dict(verdict=closure))))))
 
 
 class GateC(unittest.TestCase):
@@ -265,7 +273,9 @@ class GateC(unittest.TestCase):
         d = select_physical_joint(**ev)                    # default: a joint type is always delivered (not certified)
         self.assertEqual((d.physical_joint_status, d.working_motion_model), ("TYPE_UNOBSERVABLE", "prismatic"))
         self.assertIn("NO_MOTION", d.failure_codes)
-        self.assertIn("JOINT_TYPE_FROM_NO_SIGNIFICANT_MOTION", d.failure_codes)
+        self.assertIn("FALLBACK_NO_IDENTIFIABLE_MOTION", d.failure_codes)     # labelled placeholder, never certified
+        self.assertEqual(d.underlying_diagnosis, "NO_SIGNIFICANT_MOTION")
+        self.assertEqual(d.physical_confidence, "LOW")
         self.assertFalse(d.physics_joint_export_ready)
 
     def test_c19_unobservable_short_arc_vs_slide(self):
@@ -299,7 +309,7 @@ class GateC(unittest.TestCase):
         d = select_physical_joint(**ev)            # measured rotation about a stable hinge, no held-out preference
         self.assertEqual((d.physical_joint_status, d.working_motion_model), ("TYPE_UNOBSERVABLE", "revolute"))
         self.assertIn("SUPPORT_INCONSISTENT", d.failure_codes)
-        self.assertEqual(d.evidence["joint_type_choice"]["diagnosis"], "MODEL_INCONSISTENT")
+        self.assertEqual(d.underlying_diagnosis, "SUPPORT_INCONSISTENT")   # kept as a diagnostic, both compared
         slide = select_physical_joint(**evidence(inconsistent=True, heldout_pref="prismatic"))
         self.assertEqual(slide.working_motion_model, "prismatic")
         ev = evidence(inconsistent=True, heldout_pref="revolute")
@@ -307,13 +317,15 @@ class GateC(unittest.TestCase):
         self.assertEqual(noise.working_motion_model, "prismatic")
         ev["predictive_evidence"]["separation"] = dict(status="DISTINGUISHABLE", median_block_separation_over_sigma=4.0)
         held = select_physical_joint(**ev)
-        self.assertEqual(held.working_motion_model, "revolute", "held-out prediction decides first when separable")
+        # unified decision: held-out preference cannot resurrect a hinge the rotation detectability already excludes
+        self.assertEqual(held.working_motion_model, "prismatic")
+        self.assertIn("ROTATION_EXCLUDED", held.rejected_candidates["revolute"])
 
     def test_c22b_measured_rotation_without_a_stable_axis_is_revolute_no_motion_is_a_slide(self):
         # laptop-like: second rigid group at the end of the push, 19 deg measured, axis not stable across intervals
         lap = select_physical_joint(**evidence(inconsistent=True, rotation_detected=True, axis_ok=False, net=19.0))
         self.assertEqual(lap.working_motion_model, "revolute")
-        self.assertIn("a slide cannot rotate", lap.evidence["joint_type_choice"]["rule"])
+        self.assertIn("SLIDE_CANNOT_ROTATE", lap.rejected_candidates["prismatic"])
         # matchbox-like: motion below the null, no rotation -> the slide
         box = select_physical_joint(**evidence(trans=0.001, tnull=0.004, heldout_pref="revolute"))
         self.assertEqual(box.working_motion_model, "prismatic")
@@ -323,16 +335,24 @@ class GateC(unittest.TestCase):
         # the same evidence and kept as an uncertified WORKING model (a rotation was measured)
         ev = evidence(rotation_detected=True, axis_ok=True, net=15, hinge_verdict="CONTRADICTED")
         d = select_physical_joint(**ev)
+        # pooled rotation (no camera confirms it) vs a hinge off the observed interface: both candidates contradicted,
+        # best-effort working model by the tier-5 rule (equal contradictions, no separable held-out -> parsimony)
         self.assertEqual((d.physical_joint_status, d.working_motion_model), ("TYPE_UNOBSERVABLE", "prismatic"))
         self.assertIn("HINGE_ASSEMBLY_CONTRADICTED", d.failure_codes)
+        self.assertEqual(d.underlying_diagnosis, "MODEL_INCONSISTENT")
+        self.assertEqual(d.physical_confidence, "LOW")
         self.assertFalse(d.physics_joint_export_ready)
         self.assertEqual(select_physical_joint(**ev, legacy_r_first=True).physical_joint_status, "MODEL_INCONSISTENT")
 
-    def test_c_rotation_but_heldout_prefers_slide_keeps_a_prismatic_working_model(self):
-        ev = evidence(rotation_detected=True, axis_ok=True, net=15, heldout_pref="prismatic")
-        d = select_physical_joint(**ev)
-        self.assertEqual((d.physical_joint_status, d.working_motion_model), ("TYPE_UNOBSERVABLE", "prismatic"))
-        self.assertIn("PREDICTIVE_CONTRADICTION", d.failure_codes)
+    def test_c_rotation_with_heldout_slide_preference_stays_revolute(self):
+        # unified decision: a measured rotation physically rejects the slide; a held-out preference (noise when the
+        # R/P predictions are indistinguishable, a tier-3 score otherwise) cannot resurrect it
+        for sep in ("INDISTINGUISHABLE", "DISTINGUISHABLE"):
+            ev = evidence(rotation_detected=True, axis_ok=True, net=15, heldout_pref="prismatic")
+            ev["predictive_evidence"]["separation"]["status"] = sep
+            d = select_physical_joint(**ev)
+            self.assertEqual(d.working_motion_model, "revolute", sep)
+            self.assertIn("SLIDE_CANNOT_ROTATE", d.rejected_candidates["prismatic"])
         self.assertEqual(select_physical_joint(**ev, legacy_r_first=True).physical_joint_status, "MODEL_INCONSISTENT")
 
     def test_c_unobservable_hinge_is_not_identified(self):

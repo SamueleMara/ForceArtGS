@@ -53,9 +53,14 @@ def velocity_field_diagnostics(cands: dict, obs: TrackObservations) -> dict:
     out = dict(track=tr[i0], t0=t[i0], timestamp_mid_s=0.5 * (ts[t[i0]] + ts[t[i0 + 1]]), velocity_w=v, point_w=mid)
     for kind, c in cands.items():
         key = "R" if kind == "revolute" else "P"
-        qd = joint_rate(c.q, ts)
-        # chord-consistent rate between the two samples (not the instantaneous tangent of a large arc)
-        rate = (c.q[t[i0 + 1]] - c.q[t[i0]]) / dt
+        qd = joint_rate(c.q, ts, kind)
+        # chord-consistent rate between the two samples (not the instantaneous tangent of a large arc); revolute:
+        # the principal increment (branch invariant)
+        dq = c.q[t[i0 + 1]] - c.q[t[i0]]
+        if kind == "revolute":
+            from .angle_branch import wrap_pi
+            dq = wrap_pi(dq)
+        rate = dq / dt
         if kind == "revolute":
             from .rigid_kinematics import body_velocity
             pred = body_velocity(kind, c.axis_w, c.origin_w, rate, mid)
@@ -142,7 +147,9 @@ def run_discovery(obs: TrackObservations, calibs: dict, cfg, out_dir, scene=None
         cj[k]["observability"] = observability_report(cands[k], problem)
         if oracle is not None:
             cj[k]["oracle_diagnostic_only"] = compare_to_reference(cands[k], oracle.get("axis"), oracle.get("origin"))
+    from .angle_branch import contract as _branch_contract
     write_json(out / "joint_candidates.json", dict(candidates=cj, decision=decision.label,
+                                                  revolute_branch_contract=_branch_contract(),
                                                    coordinate_conventions=dict(T_AB="maps B to A, column vectors",
                                                                                twist="[omega; v]", units="m, rad, s")))
     write_joint_states(out / "joint_states.npz", cands, obs.frame_map)

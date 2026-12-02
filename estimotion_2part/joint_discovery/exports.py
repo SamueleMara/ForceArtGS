@@ -75,7 +75,7 @@ def write_joint_states(path, candidates: dict, frame_map):
         arrays[f"q_valid_{key}"] = c.q_valid
         arrays[f"q_sigma_{key}"] = c.q_uncertainty if c.q_uncertainty is not None else np.full(len(c.q), np.nan)
         from .tcp_contact import joint_rate
-        arrays[f"qdot_{key}"] = joint_rate(c.q, frame_map.timestamp_s)
+        arrays[f"qdot_{key}"] = joint_rate(c.q, frame_map.timestamp_s, kind)
     np.savez(path, **arrays)
 
 

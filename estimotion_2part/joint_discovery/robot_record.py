@@ -212,7 +212,8 @@ def positive_work_check(rec, authority, min_force_sigma=3.0) -> dict:
     src = np.asarray(authority.source_frame_index, int)
     q = np.asarray(authority.q, float)
     t = np.asarray(authority.timestamp_s, float)
-    qd = np.gradient(q, t)
+    from .angle_branch import angular_rate
+    qd = angular_rate(q, t) if authority.joint_type == "revolute" else np.gradient(q, t)   # circular for a revolute q
     a = np.asarray(authority.axis_world, float)
     o = np.zeros(3) if authority.origin_world is None else np.asarray(authority.origin_world, float)
     idx = {int(s): i for i, s in enumerate(rec["source_frame_index"])}

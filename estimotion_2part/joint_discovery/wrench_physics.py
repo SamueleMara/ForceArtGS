@@ -208,7 +208,7 @@ def material_velocity_at_tcp(cand, p_tcp, timestamps):
     from .rigid_kinematics import body_velocity
     from .tcp_contact import joint_rate
     kind, a, o, q = _cand(cand)
-    qd = joint_rate(q, timestamps)
+    qd = joint_rate(q, timestamps, kind)
     return body_velocity(kind, a, o, qd, np.asarray(p_tcp, float)), qd
 
 

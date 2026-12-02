@@ -83,6 +83,8 @@ def accepted_kinematics(run_root, allow_diagnostic=False, declared_joint_type=No
     bdir = Path(man["branch_dirs"][kind])
     adir = bdir / "joint_authority" / "v000"
     auth = JointAuthority.load(adir)                              # schema + joint_states sha256 (fail closed)
+    from estimotion_2part.joint_discovery.integration_contract import require_dynamics_ready
+    branch_status = require_dynamics_ready(auth, str(adir))       # revolute winding grounded (angle_branch)
     meta = json.loads((adir / "authority.json").read_text())
     v2 = json.loads(Path(sel["selection_v2"]).read_text()) if sel.get("selection_v2") else {}
     obs = {}
@@ -100,7 +102,7 @@ def accepted_kinematics(run_root, allow_diagnostic=False, declared_joint_type=No
     hand_name = "accepted" if kin == "IDENTIFIED" and sel.get("physics_joint_export_ready") else f"diagnostic_{kind}"
     hand = run / "parttwin_handoff" / hand_name / "articulated_3dgs_handoff.json"
     return dict(status=kin, selection_status=st, kind=kind, authority=auth, authority_dir=str(adir),
-                authority_id=meta.get("authority_id"), joint_states_sha256=meta.get("joint_states_sha256"),
+                revolute_branch_status=branch_status, authority_id=meta.get("authority_id"), joint_states_sha256=meta.get("joint_states_sha256"),
                 world_frame=auth.world_frame, export_ready=bool(sel.get("physics_joint_export_ready")),
                 failure_codes=sel.get("failure_codes"), selection=sel, observability=obs,
                 multimodal=dict(force_evidence_used=v2.get("force_evidence_used"),

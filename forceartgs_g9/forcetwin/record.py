@@ -186,6 +186,12 @@ def from_g9_inputs(inp, *, hypothesis_id="accepted", axis=None, origin=None, q_o
     else:
         q_src, q, q_std = (np.asarray(rc[k]) for k in ("q_src", "q", "q_std"))
     q_src = q_src.astype(int)
+    if jt == "revolute":                       # one continuous angle (angle_branch contract), never a 2 pi jump
+        from estimotion_2part.joint_discovery.angle_branch import max_step_violation
+        qf = np.asarray(q, float)
+        if max_step_violation(qf, np.isfinite(qf)) > np.pi:
+            raise RecordError(f"{hypothesis_id}: revolute q has a step > pi between consecutive samples "
+                              "(not on one continuous branch; lift it with angle_branch.revolute_lift)")
     q_std = np.asarray(q_std, float).copy()
     pos = q_std[np.isfinite(q_std) & (q_std > 0)]
     floor = float(np.median(pos)) if len(pos) else 1e-3

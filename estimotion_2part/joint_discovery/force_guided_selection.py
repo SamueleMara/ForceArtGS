@@ -242,10 +242,14 @@ def force_guided_evidence(fs, cands, partition, cfg) -> dict:
 
 
 # =============================================================================================== selection
-def reselect(v2_dir, *, force_guided=None, legacy_r_first=False) -> dict:
-    """``select_physical_joint`` on the CACHED evidence of a v2 selection directory (same folds, support, scores)."""
+def reselect(v2_dir, *, force_guided=None, legacy_r_first=False, evidence_dir=None) -> dict:
+    """``select_physical_joint`` on the CACHED evidence of a v2 selection directory (same folds, support, scores) and
+    the persisted camera / contact evidence bundle. Only the historical control (``legacy_r_first``) runs without the
+    bundle; every other call fails loudly when it is missing (no silent default)."""
     from .physical_selection import select_physical_joint
+    from .selection_admissibility import load_bundle
     v2 = Path(v2_dir)
+    bundle = None if legacy_r_first else load_bundle(evidence_dir or v2 / "physical_evidence")
     fe = json.loads((v2 / "motion_field" / "field_evidence.json").read_text())
     null = json.loads((v2 / "motion_field" / "rotation_null_calibration.json").read_text())
     conf = json.loads((v2 / "support" / "conflict_report.json").read_text())
@@ -266,12 +270,115 @@ def reselect(v2_dir, *, force_guided=None, legacy_r_first=False) -> dict:
         predictive_evidence=dict(separation=sep, heldout=ho), render_evidence=None, robot_evidence=rob,
         cfg={k: th[k] for k in ("max_support_noise_ratio", "prismatic_margin", "max_axis_disagreement_deg",
                                 "max_camera_axis_disagreement_deg") if k in th},
-        legacy_r_first=legacy_r_first)
-    return dec.to_json()
+        camera_evidence=None if bundle is None else bundle["camera"],
+        contact_path=None if bundle is None else bundle["contact_path"], legacy_r_first=legacy_r_first)
+    out = dec.to_json()
+    out["evidence_bundle"] = None if bundle is None else bundle["dir"]
+    return out
+
+
+# =============================================================================================== evidence bundle
+def _input_hashes(accepted_dir, v2_dir, robot_archive=None) -> dict:
+    acc, v2 = Path(accepted_dir), Path(v2_dir)
+    mm = acc.parent
+    return dict(tracks_observations=_sha(acc / "tracks_observations.npz"),
+                joint_candidates_v2=_sha(v2 / "joint_candidates_v2.json"),
+                joint_states_v2=_sha(v2 / "joint_states_v2.npz"),
+                joint_selection_v2=_sha(v2 / "joint_selection_v2.json"),
+                block_partition=_sha(v2 / "model_comparison" / "block_partition.json"),
+                common_support=_sha(v2 / "support" / "common_support.npz"),
+                attachment_evidence=_sha(v2 / "assembly" / "attachment_evidence.json"),
+                contact_segments=_sha(mm / "contact_mode_segments.json"),
+                tcp_trajectory=_sha(mm / "robot" / "tcp_trajectory_world.npz"),
+                robot_archive=_sha(robot_archive))
+
+
+def cache_key(accepted_dir, robot_archive=None, config=None, v2_dir=None) -> dict:
+    """Production cache key of a force-guided (B3) decision: exact inputs + selector SOURCE CODE hash + resolved config
+    hash. A cached version lacking either hash is stale."""
+    from .selection_admissibility import selector_code_sha256
+    acc = Path(accepted_dir)
+    v2 = Path(v2_dir) if v2_dir else acc / "selection"
+    key = dict(_input_hashes(acc, v2, robot_archive))
+    th = json.loads((v2 / "joint_selection_v2.json").read_text()).get("thresholds") if \
+        (v2 / "joint_selection_v2.json").is_file() else None
+    key["selector_code_sha256"] = selector_code_sha256()
+    key["selector_config_sha256"] = hashlib.sha256(json.dumps(dict(force_guided=load_config(config), v2_thresholds=th),
+                                                              sort_keys=True, default=str).encode()).hexdigest()
+    return key
+
+
+def ensure_evidence_bundle(scene, accepted_dir, v2_dir, out_dir, *, log=print) -> Path:
+    """The v2 stage's own bundle when it exists and matches the current inputs; otherwise an evidence-only rebuild from
+    the cached tracks / support / partition / candidates / contact files into ``out_dir`` (append-only, no AllTracker,
+    no 3DGS, no dynamics, no simulator)."""
+    from .selection_admissibility import BUNDLE_SCHEMA, load_bundle
+    v2 = Path(v2_dir)
+    own = v2 / "physical_evidence"
+    if (own / "bundle_manifest.json").is_file():
+        schema = json.loads((own / "bundle_manifest.json").read_text()).get("schema")
+        if schema == BUNDLE_SCHEMA:
+            load_bundle(own)
+            return own
+        log(f"[evidence] v2 bundle schema {schema} is stale (current {BUNDLE_SCHEMA}): rebuilding from cached inputs")
+    return build_evidence_bundle(scene, accepted_dir, v2, out_dir, log=log)
+
+
+def build_evidence_bundle(scene, accepted_dir, v2_dir, out_dir, *, log=print) -> Path:
+    from .config import load_joint_discovery_config
+    from .model_selection import calibrated_noise
+    from .motion_field import PointTable
+    from .observations import TrackObservations, load_scene_cameras
+    from .selection_admissibility import write_bundle
+    from .selection_v2 import _noise_json, physical_evidence
+    acc, v2 = Path(accepted_dir), Path(v2_dir)
+    man = json.loads((v2 / "manifest.json").read_text())
+    cfg = load_joint_discovery_config(man["config"])
+    obs = TrackObservations.load(acc / "tracks_observations.npz")
+    part = json.loads((v2 / "model_comparison" / "block_partition.json").read_text())
+    held = sorted({t for b, h in zip(part["blocks"], part["heldout"]) if h for t in b})
+    train = obs.select_obs(~np.isin(obs.time, held))
+    cs = np.load(v2 / "support" / "common_support.npz")
+    conf = json.loads((v2 / "support" / "conflict_report.json").read_text())
+    support = dict(S_core=np.asarray(cs["S_core"], bool), M_proposal=np.asarray(cs["M_proposal"], bool),
+                   base_compensation=conf.get("base_compensation"))
+    if len(support["M_proposal"]) != train.n_tracks:
+        raise ValueError(f"cached support has {len(support['M_proposal'])} tracks, observations {train.n_tracks}")
+    tr_t = [t for t in range(obs.frame_map.T) if t not in set(held)]
+    bnd = sorted({b[0] for b, h in zip(part["blocks"], part["heldout"]) if not h} | {tr_t[-1]})
+    noise, _ = calibrated_noise(train, cfg)
+    calibs, _ = load_scene_cameras(scene, obs.camera_ids)
+    tab = PointTable(train, noise, calibs)
+    att = json.loads((v2 / "assembly" / "attachment_evidence.json").read_text())
+    cj = json.loads((v2 / "joint_candidates_v2.json").read_text())["candidates"]
+    js = np.load(v2 / "joint_states_v2.npz")
+    cands = {k: dict(axis=np.asarray(c["axis"], float), origin=None if c.get("origin") is None else
+                     np.asarray(c["origin"], float), q=np.asarray(js[f"q_{k}"], float)) for k, c in cj.items()}
+    mm = acc.parent
+    contact_inputs = None
+    if (mm / "contact_mode_segments.json").is_file() and (mm / "robot" / "tcp_trajectory_world.npz").is_file():
+        segs = json.loads((mm / "contact_mode_segments.json").read_text()).get("segments") or []
+        p_tcp = np.asarray(np.load(mm / "robot" / "tcp_trajectory_world.npz")["p_tcp_w"], float)
+        from .selection_admissibility import check_alignment
+        check_alignment(obs.frame_map, p_tcp=p_tcp, **{f"q_{k}": c["q"] for k, c in cands.items()})
+        contact_inputs = dict(segments=segs, p_tcp=p_tcp, candidates=cands)
+    log(f"[evidence] rebuilding the camera / contact evidence bundle from cached inputs ({len(obs.camera_ids)} cameras)")
+    fe = json.loads((v2 / "motion_field" / "field_evidence.json").read_text())
+    fax = (fe.get("hinge") or {}).get("axis")
+    fax = fax if fax is not None else (fe.get("shared_axis") or {}).get("axis")
+    cam, cpath, closure = physical_evidence(
+        train, tab, support, bnd, noise, calibs, cfg, att, cands, contact_inputs, log=log, full_obs=obs,
+        heldout_blocks=[b for b, h in zip(part["blocks"], part["heldout"]) if h],
+        interface_points=att.get("interface_points"), field_axis=fax)
+    return write_bundle(Path(out_dir), cam, cpath, closure=closure, inputs=_input_hashes(acc, v2),
+                        provenance=dict(stage="cached rebuild (force_guided_selection.build_evidence_bundle)",
+                                        noise=_noise_json(noise), noise_source="calibrated_noise on the cached "
+                                        "training observations (v2 used its fit's noise)", boundaries=bnd))
 
 
 KEEP = ("physical_joint_status", "working_motion_model", "working_model_is_approximation", "physics_joint_export_ready",
-        "selected_candidate", "failure_codes", "reasons", "counterfactual")
+        "selected_candidate", "failure_codes", "reasons", "counterfactual", "physical_confidence", "decision_basis",
+        "underlying_diagnosis", "rejected_candidates", "decision_path", "camera_evidence", "evidence_bundle")
 
 
 def run(scene, accepted_dir, out_dir, *, robot_archive=None, v2_dir=None, config=None, log=print) -> dict:
@@ -283,12 +390,9 @@ def run(scene, accepted_dir, out_dir, *, robot_archive=None, v2_dir=None, config
     (out / "resolved_config.yaml").write_text(yaml.safe_dump(dict(force_guided_selection=cfg)))
     cached = load_cached(accepted_dir, v2_dir)
     v2 = Path(cached["v2_dir"])
-    hashes = dict(tracks_observations=_sha(Path(accepted_dir) / "tracks_observations.npz"),
-                  joint_candidates_v2=_sha(v2 / "joint_candidates_v2.json"),
-                  joint_states_v2=_sha(v2 / "joint_states_v2.npz"),
-                  joint_selection_v2=_sha(v2 / "joint_selection_v2.json"),
-                  block_partition=_sha(v2 / "model_comparison" / "block_partition.json"), robot_archive=_sha(robot_archive))
+    hashes = cache_key(accepted_dir, robot_archive, config, v2_dir=v2)
     (out / "source_hashes.json").write_text(json.dumps(hashes, indent=1))
+    bundle_dir = ensure_evidence_bundle(scene, accepted_dir, v2, out / "physical_evidence", log=log)
     fs = None
     if robot_archive is None or not Path(robot_archive).is_file():
         f_reason = f"robot archive unavailable: {robot_archive}"
@@ -299,6 +403,9 @@ def run(scene, accepted_dir, out_dir, *, robot_archive=None, v2_dir=None, config
         except Exception as e:                                                # recorded, never fatal
             f_reason = f"{type(e).__name__}: {e}"
     if fs is not None:
+        from .selection_admissibility import check_alignment
+        check_alignment(cached["obs"].frame_map, F=fs["F"], p_tcp=fs["p_tcp"],
+                        **{f"q_{k}": c["q"] for k, c in cached["cands"].items()})
         (out / "force_source_contract.json").write_text(json.dumps(fs["contract"], indent=1, default=str))
         ev = force_guided_evidence(fs, cached["cands"], cached["partition"], cfg)
     else:
@@ -307,21 +414,24 @@ def run(scene, accepted_dir, out_dir, *, robot_archive=None, v2_dir=None, config
     _csv(out / "force_vs_ee.csv", ev.get("ee_rows") or [])
     _csv(out / "force_vs_candidate_motion.csv", ev.get("candidate_rows") or [])
     fg = {k: v for k, v in ev.items() if k not in ("ee_rows", "candidate_rows")}
-    B0 = reselect(v2, legacy_r_first=True)
-    B1 = reselect(v2)
-    B2 = reselect(v2, force_guided=dict(status="DIAGNOSTIC_ONLY", force_vs_ee=fg.get("force_vs_ee")))
-    B3 = reselect(v2, force_guided=fg)
+    B0 = reselect(v2, legacy_r_first=True)                    # historical control (pre-repair R-first selector)
+    B1 = reselect(v2, evidence_dir=bundle_dir)
+    B2 = reselect(v2, force_guided=dict(status="DIAGNOSTIC_ONLY", force_vs_ee=fg.get("force_vs_ee")),
+                  evidence_dir=bundle_dir)
+    B3 = reselect(v2, force_guided=fg, evidence_dir=bundle_dir)
+    from .selection_admissibility import write_decision_reports
+    write_decision_reports(out, B3)
     base = cached["selection"]
     for name, d in (("selection_baseline.json", B0), ("selection_corrected_visual.json", B1),
                     ("selection_force_guided.json", B3)):
-        full = dict(base, **{k: d[k] for k in KEEP}, force_evidence_status=fg.get("status"),
+        full = dict(base, **{k: d.get(k) for k in KEEP}, force_evidence_status=fg.get("status"),
                     force_guided=fg if name == "selection_force_guided.json" else None,
                     evidence=dict(base.get("evidence") or {}, remote_hinge=d["evidence"].get("remote_hinge"),
                                   force_guided=fg if name == "selection_force_guided.json" else None),
                     selection_variant=name.split(".")[0], automatic_only="no operator declaration is an input")
         (out / name).write_text(json.dumps(full, indent=1, default=str))
-    diff = {lab: {k: d[k] for k in ("physical_joint_status", "working_motion_model", "physics_joint_export_ready",
-                                    "selected_candidate", "failure_codes")}
+    diff = {lab: {k: d.get(k) for k in ("physical_joint_status", "working_motion_model", "physics_joint_export_ready",
+                                        "selected_candidate", "failure_codes", "physical_confidence", "decision_basis")}
             for lab, d in (("B0_baseline", B0), ("B1_corrected_visual", B1), ("B2_plus_force_diagnostics", B2),
                            ("B3_force_guided", B3))}
     diff["force_changed_decision_beyond_B1"] = (B3["physical_joint_status"], B3["working_motion_model"]) != \
@@ -347,6 +457,8 @@ def run(scene, accepted_dir, out_dir, *, robot_archive=None, v2_dir=None, config
               B1=f"{B1['physical_joint_status']}/{B1['working_motion_model']}",
               B3=f"{B3['physical_joint_status']}/{B3['working_motion_model']}",
               export_ready=B3["physics_joint_export_ready"], force_evidence_status=fg.get("status"),
+              B3_confidence=B3.get("physical_confidence"), B3_basis=B3.get("decision_basis"),
+              evidence_bundle=str(bundle_dir), selector_code_sha256=hashes.get("selector_code_sha256"),
               force_reason=fg.get("reason"), force_changed_decision_beyond_B1=diff["force_changed_decision_beyond_B1"])
     (out / "STATUS.json").write_text(json.dumps(st, indent=1, default=str))
     (out / "summary.md").write_text(summary_md([dict(st, model_comparison=mc)]))

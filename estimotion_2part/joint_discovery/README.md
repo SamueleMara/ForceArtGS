@@ -34,6 +34,42 @@ preparation or training calls this package. Legacy behaviour is unchanged (test 
 | `physical_selection.py` | Stage E: confirmed sliding contact and calibrated force inside candidate refinement (`fit_geometry(extra=...)`) and held-out comparison (S2/S3/S4), force goodness-of-fit gate, wrench null controls. Abstains unless gates pass. |
 | `cli.py` | `synthetic`, `extract`, `from-dumps`, `fit` (ablation flags, `--fold-from`, `--experiment-id`, `--physical-selection`), `audit-depth`, `folds`, `robot-archive`, `summarize`. |
 
+## Revolute joint coordinate: one continuous angle (`angle_branch.py`)
+
+A revolute pose is periodic, `R(q) = R(q + 2πk)`; finite differences of raw `q` are not. A single sample on another
+`2π` branch is invisible to the reprojection loss but becomes a `±2π/Δt` velocity impulse. Every consumer therefore uses
+the shared contract in `angle_branch.py` (spec `FORCEARTGS_CODEX_DEFINITIVE_REVOLUTE_2PI_BRANCH_FIX.md`):
+
+* **Solver.** `torch_lsq` uses the wrapped increments `wrap(q[i+1]-q[i])` (`atan2(sin, cos)`) in the temporal prior.
+  Unobserved frames are interpolated inside the objective along the shortest arc between their optimised neighbours
+  (they are no longer frozen seeds). The objective is invariant to `q_t += 2πn` at any observed frame. Revolute only;
+  prismatic is bit-for-bit unchanged.
+* **Fit.** `geometry_fit` lifts the seed before the first anchor inversion and E-step. After each solve it lifts the
+  solver's own trajectory from `q(ref) = 0` and verifies that the lifted state has the same objective terms and poses.
+  If it does not, the fit re-solves once (`BRANCH_OBJECTIVE_MISMATCH` / `BRANCH_REFINEMENT_FAILED`). The covariance is
+  re-linearised at the accepted state. Interpolated frames keep `q_valid = False` and a NaN sigma.
+* **Ambiguity.** A step whose principal increment is within the noise of `±π`, or a gap long enough to hide a turn
+  (speed bound from the regularly sampled steps), is reported as `AMBIGUOUS_WINDING`. The shortest-arc working
+  trajectory is kept for rendering but is not winding-certified.
+* **Authority.** `JointAuthority.validate` rejects consecutive valid samples more than `π` apart
+  (`REVOLUTE_BRANCH_DISCONTINUITY`). `derived_from["revolute_branch"]` carries the provenance.
+  `require_dynamics_ready` (G9 adapter, rest-to-rest) refuses an uncertified winding.
+* **Extension.** Per-frame angles are aligned to the frozen parent's branch. The overlap is validated on the physical
+  pose difference `wrap(q_ext - q_parent)`, and the final trajectory (relative-to-base when the base frame applies) is
+  lifted once.
+* **Rates.** `tcp_contact.joint_rate(q, t, kind)` and `angle_branch.angular_rate` use circular increments for
+  revolute joints.
+* **Other angle producers.** The G9/forcetwin per-frame hinge refits (`kinematics_hypotheses.q_rgbd_frames`, principal
+  values relative to frame 0) are lifted with `revolute_lift` before they are used as a trajectory, and
+  `forcetwin.record` refuses a revolute q with a step > π. The rigid-motion closure averages duplicated per-interval
+  angles circularly. The simulators report an unwrapped continuous joint (checked on SAPIEN), so G10 needs no change.
+* **Caches.** `angle_branch.contract_sha256()` is recorded in `joint_candidates.json` and in the multimodal stamp. The
+  controller sets aside a stale fit and supersedes a branch whose authority changed (moved aside, never deleted).
+
+Tests: `tests/test_revolute_branch_consistency.py` (T01-T35). Re-fit any cached run under the contract with
+`FORCEARTGS_BRANCH_CHECK_RUNS=<discovery fit dir>[:<fit dir>...] pytest tests/test_revolute_branch_consistency.py -k t25`.
+Executed regression against the pre-fix commit: `tools/revolute_branch_regression.py --results-root <results_dd_mm_yy>`.
+
 ## Commands
 
 ```bash

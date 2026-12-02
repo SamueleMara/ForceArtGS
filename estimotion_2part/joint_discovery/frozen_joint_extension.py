@@ -26,6 +26,13 @@ range that CONTAINS the clip frames. Nothing is re-estimated about the joint; no
    motion; then the base-frame q replaces the world q on EVERY frame (parent frames included: mixing the two would put
    the nudge back as a jump), re-gauged to the parent's q at its reference frame. Step 4 still validates the WORLD q
    against the parent (the parent is a world-frame fit); the size of the correction is reported.
+7. Revolute winding (``angle_branch``): per-frame angles are principal values, the parent is one continuous lift. Each
+   q_ext is aligned to the PARENT's winding branch by continuity from an overlap frame (nearest the parent's value),
+   the overlap is validated on the physical pose difference wrap(q_ext - q_parent) (the coordinate difference is
+   reported separately; a 2 pi gauge jump can never make INCONSISTENT_WITH_AUTHORITY), and the final trajectory
+   (base-frame q when applied, i.e. the RELATIVE-TO-BASE coordinate) is lifted once from q(ref) = 0 with the parent's
+   own frames held: gaps that could hide turns are flagged AMBIGUOUS_WINDING and the authority is then not
+   winding-certified (no validated velocities / dynamics), while the render pose stays usable.
 """
 from __future__ import annotations
 
@@ -36,6 +43,7 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import minimize_scalar
 
+from . import angle_branch as ab
 from .integration_contract import AuthorityError, JointAuthority
 from .rigid_kinematics import A_joint
 from .support_consistency import _to_base_frame, estimate_base_motion
@@ -83,6 +91,11 @@ def _per_point_q(auth, Xc, x):
 
 def _solve(auth, Xc, x, tau):
     qi, w = _per_point_q(auth, Xc, x)
+    if auth.joint_type == "revolute":
+        # per-point angles are principal values: near +-pi one physical angle splits into ~+pi and ~-pi samples, which
+        # would corrupt the median and inflate the MAD by ~2 pi. Centre them on their circular mean first.
+        m0 = math.atan2(float(np.sum(w * np.sin(qi))), float(np.sum(w * np.cos(qi))))
+        qi = m0 + ab.wrap_pi(qi - m0)
     q0 = _wmedian(qi, w)
     span = 0.2 if auth.joint_type == "revolute" else 0.05
 
@@ -285,9 +298,19 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
     ia = auth_idx_of_t[ok_ov]
     qa = np.asarray(auth.q, float)[ia]
     sa = (np.asarray(auth.q_sigma, float)[ia] if auth.q_sigma is not None else np.zeros(len(ia)))
+    revolute = auth.joint_type == "revolute"
+    ts_full = np.asarray(fm.timestamp_s, float)
+    align = None
+    if revolute:
+        q_ext, align = _align_to_parent(q_ext, ok_ov, qa, ts_full)
     diff = q_ext[ok_ov] - qa
-    offset = float(np.median(diff))
-    d0 = diff - offset
+    if revolute:
+        phys = ab.wrap_pi(diff)                        # physical pose difference (branch free)
+        offset = float(ab.wrap_pi(np.median(phys)))
+        d0 = ab.wrap_pi(phys - offset)
+    else:
+        offset = float(np.median(diff))
+        d0 = diff - offset
     z_raw = d0 / np.maximum(np.hypot(s_ext[ok_ov], sa), 1e-12)
     infl = max(1.0, float(np.sqrt(np.mean(z_raw ** 2))))
     rms = float(np.sqrt(np.mean(d0 ** 2)))
@@ -300,6 +323,13 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
                per_frame=[dict(source_frame=int(src_full[t]), q_parent=float(a), q_extension=float(q_ext[t] - offset),
                                sigma_extension=float(s_ext[t] * infl), n_points=int(n_pts[t]))
                           for t, a in zip(ok_ov, qa)])
+    if revolute:
+        coord = diff - offset
+        val.update(metric="physical pose difference wrap(q_ext - offset - q_parent)",
+                   coordinate_rms_difference=float(np.sqrt(np.mean(coord ** 2))),
+                   coordinate_max_abs_difference=float(np.max(np.abs(coord))),
+                   branch_mismatch_frames=[int(src_full[t]) for t, c, d in zip(ok_ov, coord, d0) if abs(c - d) > np.pi],
+                   branch_alignment=align)
     rep["validation"] = val
     if rms > tol:
         return dict(status="INCONSISTENT_WITH_AUTHORITY", report=dict(rep, reason=f"rms difference {rms:.4g} > {tol:.4g} "
@@ -333,10 +363,15 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
         t_ref = int(np.flatnonzero(src_full == ref_src)[0])
         q_ref_parent = float(np.asarray(auth.q, float)[auth.reference_time_index])
         ovb = ok_ov[np.isfinite(qb[ok_ov])]
+        if revolute:
+            # relative-to-base coordinate: principal values -> the parent's branch before any gauge or comparison
+            qb, _ = _align_to_parent(qb, ovb, np.asarray(auth.q, float)[auth_idx_of_t[ovb]], ts_full)
         off_b = (float(qb[t_ref]) - q_ref_parent if np.isfinite(qb[t_ref]) else
                  float(np.median(qb[ovb] - np.asarray(auth.q, float)[auth_idx_of_t[ovb]])))
         fin = np.isfinite(qb)
         d_par = qb[ovb] - off_b - np.asarray(auth.q, float)[auth_idx_of_t[ovb]]
+        if revolute:
+            d_par = ab.wrap_pi(d_par)
         rep["base_frame"].update(gauge_offset=off_b, n_frames_base_frame=int(fin.sum()),
                                  parent_frames_without_base_q=int((par & ~fin).sum()),
                                  q_change_vs_parent_on_overlap=dict(
@@ -350,6 +385,12 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
         keep = keep | fin
     sel_t = np.flatnonzero(keep)
     ref_new = int(np.flatnonzero(src_full[sel_t] == ref_src)[0])
+    branch = None
+    if revolute:
+        q_sel, branch = _final_lift(q_new[sel_t], ts_full[sel_t], ref_new, source[sel_t] == "parent", align)
+        q_new = q_new.copy()
+        q_new[sel_t] = q_sel
+        rep["revolute_branch"] = branch
     s_fill = float(np.nanmedian(s_new[sel_t])) if np.isfinite(s_new[sel_t]).any() else 1e-3
     q_sigma = np.where(np.isfinite(s_new[sel_t]), s_new[sel_t], s_fill)
     new = JointAuthority(
@@ -366,13 +407,52 @@ def extend_authority(auth: JointAuthority, obs, *, tau_m=0.006, moving_ratio=0.3
                           q_frame=("BASE (part pose relative to the nudged base, every frame)" if bf["applied"]
                                    else "WORLD (fixed base)"),
                           base_frame={k: v for k, v in bf["report"].items()
-                                      if k not in ("per_frame_translation_m", "per_frame_rotation_deg")}),
+                                      if k not in ("per_frame_translation_m", "per_frame_rotation_deg")},
+                          **({"revolute_branch": branch} if branch is not None else {})),
         parent_authority_id=rep["parent_authority_id"], version=int(auth.version) + 1, world_frame=auth.world_frame)
     new.validate()
     rep["result"] = dict(n_frames=int(len(sel_t)), n_valid=int(new.q_valid.sum()),
                          q_source=dict(zip(map(int, src_full[sel_t]), source[sel_t].tolist())),
                          n_points_per_frame=dict(zip(map(int, src_full[sel_t]), n_pts[sel_t].tolist())))
     return dict(status="EXTENDED", report=rep, authority=new)
+
+
+def _align_to_parent(q_ext, overlap_t, q_parent_overlap, timestamps):
+    """Per-frame principal angles -> the parent's continuous branch: lift the finite q_ext by continuity, seeded at the
+    first overlap frame on the 2 pi representative nearest the parent's value there. Returns (q_aligned, report)."""
+    q_ext = np.asarray(q_ext, float)
+    fin = np.isfinite(q_ext)
+    if not fin.any() or not len(overlap_t):
+        return q_ext, dict(status="NOT_APPLICABLE")
+    seed = int(overlap_t[0])
+    L = ab.revolute_lift(np.where(fin, q_ext, 0.0), fin, timestamps, seed, seed_value=float(q_parent_overlap[0]))
+    out = np.where(fin, L.q, np.nan)
+    k = np.round((np.asarray(q_parent_overlap, float) - out[overlap_t]) / ab.TWO_PI)
+    return out, dict(status=L.status, seed_frame=seed, n_turns_applied=int(np.sum(L.turns[fin] != 0)),
+                     overlap_frames_off_parent_branch=int(np.sum(k != 0)),
+                     ambiguous_gaps=len(L.diagnostics["ambiguous_gaps"]))
+
+
+def _final_lift(q, timestamps, ref, is_parent, align):
+    """One continuous angle over the final authority frames from q(ref) = 0; the parent's own frames must come out
+    unchanged (they are one continuous lift already), else PARENT_BRANCH_CONFLICT is reported and they are kept."""
+    q = np.asarray(q, float)
+    L = ab.revolute_lift(q, np.ones(len(q), bool), timestamps, ref)
+    out = L.q.copy()
+    out[ref] = 0.0
+    moved_parent = np.flatnonzero(is_parent & (L.turns != 0))
+    status = L.status
+    if len(moved_parent):
+        out[is_parent] = q[is_parent]
+        status = "PARENT_BRANCH_CONFLICT"
+    certified = status == "CONTINUOUS" and (align or {}).get("status") in (None, "CONTINUOUS", "NOT_APPLICABLE")
+    return out, dict(algorithm=ab.ALGORITHM_VERSION, contract_sha256=ab.contract_sha256(), winding=status,
+                     winding_certified=bool(certified), source="FROZEN_JOINT_Q_EXTENSION",
+                     n_samples_corrected=int(np.sum(L.turns[~is_parent] != 0)),
+                     parent_frames_moved=moved_parent.tolist()[:20], ambiguous_gaps=L.diagnostics["ambiguous_gaps"],
+                     max_abs_step_rad=float(np.max(np.abs(np.diff(out)))) if len(out) > 1 else 0.0,
+                     speed_bound_rad_s=L.diagnostics["speed_bound_rad_s"], alignment=align,
+                     reference_gauge=dict(index=int(ref), value=0.0))
 
 
 def write_extension(result, out_dir) -> dict:

@@ -103,8 +103,12 @@ def _obs(xs, static, tv, noise, rng):
 
 
 def selector_inputs(*, rotation=True, hinge_fit="CONTRADICTED", hinge_field="WEAK", sep="INDISTINGUISHABLE",
-                    ho_pref="none", inconsistent=False, d10_fit=2.3, half=0.34, axis_dis=False):
-    """Minimal evidence dicts for ``select_physical_joint`` (the dog-like remote-hinge case by default)."""
+                    ho_pref="none", inconsistent=False, d10_fit=2.3, half=0.34, axis_dis=False, closure="FAIL",
+                    r_closure="PASS", p_closure="PASS"):
+    """Minimal evidence dicts for ``select_physical_joint`` (the dog-like remote-hinge case by default).
+
+    ``closure``: rigid-motion closure of the pooled rotation about the fitted hinge. The dog default is FAIL (the
+    46.9 deg pooled rotation about a hinge 2.3 m away predicts metres of travel for 6.2 cm measured)."""
     rot = dict(rotation_detected=rotation, net_rotation_deg=46.9 if rotation else 0.4,
                net_rotation_ci95_deg=[15.9, 82.5] if rotation else [-0.5, 1.1],
                net_centroid_translation_norm_m=0.062, rotation_upper_bound_deg=82.5 if rotation else 1.1,
@@ -127,7 +131,12 @@ def selector_inputs(*, rotation=True, hinge_fit="CONTRADICTED", hinge_field="WEA
                                                      inconsistency_flags=["two rigid groups"] if inconsistent else [])),
                 attachment_evidence=att,
                 predictive_evidence=dict(separation=dict(status=sep, median_block_separation_over_sigma=1.5),
-                                         heldout=dict(status="OK", preference=ho_pref)))
+                                         heldout=dict(status="OK", preference=ho_pref)),
+                camera_evidence=dict(kinematic_closure=dict(
+                    pooled=dict(camera_rotation=dict(verdict=closure, reason=f"fixture closure {closure}"),
+                                translation=dict(verdict="FAIL" if closure == "PASS" else "PASS")),
+                    candidates=dict(revolute=dict(heldout=dict(verdict=r_closure)),
+                                    prismatic=dict(heldout=dict(verdict=p_closure))))))
 
 
 def force_source_from(cached, eff, sigma_F=0.01):

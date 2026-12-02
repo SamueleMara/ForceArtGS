@@ -73,7 +73,7 @@ class PhysicalResiduals:
     def force_rows(self, kind, axis, origin, q):
         if self.f is None or len(self.ft) == 0:
             return np.zeros(0)
-        qd = joint_rate(q, self.ts)
+        qd = joint_rate(q, self.ts, kind)
         out = []
         for t in self.ft:
             n_out = _rot(kind, axis, q[t])[0] @ self.n0
@@ -166,7 +166,7 @@ def physical_stage(fit_tr, test_obs, decision, cfg, physical: dict, out_dir=None
                 fh = f_w / np.where(fn > 0, fn, 1)[:, None]
                 v_tcp = tcp_velocity(rec.p_tcp_w, rec.timestamp_s)
                 from .rigid_kinematics import relative_slip
-                slip = relative_slip(k, c.axis_w, c.origin_w, joint_rate(c.q, rec.timestamp_s), rec.p_tcp_w, v_tcp)
+                slip = relative_slip(k, c.axis_w, c.origin_w, joint_rate(c.q, rec.timestamp_s, k), rec.p_tcp_w, v_tcp)
                 act = np.zeros(T, bool)
                 act[ft] = True
                 m = fit_shared_mu(fh, k, c.axis_w, c.q, surf[k].n0, slip, act, pc.mu_max)
@@ -275,7 +275,7 @@ def _force_nulls(cs, rec, f_w, te_t, tr_t, surf, pc, cfg) -> dict:
             fh = f / np.where(fn > 0, fn, 1)[:, None]
             v_tcp = tcp_velocity(rec.p_tcp_w, rec.timestamp_s)
             from .rigid_kinematics import relative_slip
-            slip = relative_slip(k, c.axis_w, c.origin_w, joint_rate(c.q, rec.timestamp_s), rec.p_tcp_w, v_tcp)
+            slip = relative_slip(k, c.axis_w, c.origin_w, joint_rate(c.q, rec.timestamp_s, k), rec.p_tcp_w, v_tcp)
             act = np.zeros(len(f), bool)
             act[tr_t[fn[tr_t] > pc.min_force_n]] = True
             mu = fit_shared_mu(fh, k, c.axis_w, c.q, surf[k].n0, slip, act, pc.mu_max)["mu"] or 0.0
@@ -301,7 +301,8 @@ def _force_nulls(cs, rec, f_w, te_t, tr_t, surf, pc, cfg) -> dict:
 # =========================================================================== joint selection v2 (spec section 7)
 PHYSICAL_STATUSES = ("IDENTIFIED_REVOLUTE", "IDENTIFIED_PRISMATIC", "TYPE_UNOBSERVABLE", "MODEL_INCONSISTENT",
                      "NO_SIGNIFICANT_MOTION")
-WORKING_MODELS = ("revolute", "prismatic", "static", "none")
+WORKING_MODELS = ("revolute", "prismatic", "static", "none")      # static / none: historical control (B0) only
+CONFIDENCE = ("HIGH", "MODERATE", "LOW")
 
 
 @dataclasses.dataclass
@@ -316,6 +317,14 @@ class PhysicalDecision:
     uncertainty: dict
     failure_codes: list
     counterfactual: dict = dataclasses.field(default_factory=dict)
+    # unified physical decision (FORCEARTGS_CODEX_UNIFIED_PHYSICAL_JOINT_DECISION section 2)
+    physical_confidence: str = "LOW"
+    decision_basis: str = ""
+    underlying_diagnosis: str | None = None
+    rejected_candidates: dict = dataclasses.field(default_factory=dict)
+    candidate_evidence: dict = dataclasses.field(default_factory=dict)
+    camera_evidence: dict | None = None
+    decision_path: list = dataclasses.field(default_factory=list)
 
     def __post_init__(self):
         if self.physical_joint_status not in PHYSICAL_STATUSES:
@@ -324,6 +333,10 @@ class PhysicalDecision:
             raise ValueError(f"unknown working_motion_model {self.working_motion_model}")
         if self.physics_joint_export_ready and not self.physical_joint_status.startswith("IDENTIFIED_"):
             raise ValueError("physics_joint_export_ready requires an IDENTIFIED_* physical status")
+        if self.physics_joint_export_ready and self.working_model_is_approximation:
+            raise ValueError("an approximate working model is never physics-export ready")
+        if self.physical_confidence not in CONFIDENCE:
+            raise ValueError(f"unknown physical_confidence {self.physical_confidence}")
 
     def to_json(self) -> dict:
         return dataclasses.asdict(self)
@@ -336,10 +349,11 @@ def _axis_angle(a, b):
     return float(np.degrees(np.arccos(min(1.0, abs(float(a @ b))))))
 
 
-def select_physical_joint(*, motion_evidence, model_fits, common_support, attachment_evidence, predictive_evidence,
-                          render_evidence=None, robot_evidence=None, cfg=None,
-                          legacy_r_first=False) -> PhysicalDecision:
-    """Evidence hierarchy of spec section 7, in order. Never converts ambiguity into a physical joint.
+def _legacy_select_physical_joint(*, motion_evidence, model_fits, common_support, attachment_evidence,
+                                  predictive_evidence, render_evidence=None, robot_evidence=None, cfg=None,
+                                  legacy_r_first=False) -> PhysicalDecision:
+    """HISTORICAL CONTROL ONLY (B0 / ``legacy_r_first``): the earlier R-first evidence hierarchy, kept to report what
+    the pre-repair selector decided. Production (v2, B1, B3, offline) uses ``compare_physical_joint_candidates``.
 
     ``motion_evidence``: dict(rotation=rotation_vs_translation_evidence, shared_axis, hinge, null, support_quality)
     ``model_fits``: {kind: dict(axis, origin)} training-split fits
@@ -626,6 +640,277 @@ def select_physical_joint(*, motion_evidence, model_fits, common_support, attach
     codes.append("TYPE_UNOBSERVABLE")
     # render / robot may not confer a type here (spec 7.6-7.7); they are recorded only
     return decide("TYPE_UNOBSERVABLE", "prismatic", None)
+
+
+def select_physical_joint(*, motion_evidence, model_fits, common_support, attachment_evidence, predictive_evidence,
+                          render_evidence=None, robot_evidence=None, cfg=None, camera_evidence=None, contact_path=None,
+                          legacy_r_first=False) -> PhysicalDecision:
+    """Public wrapper kept for every caller: builds ONE evidence record and calls the single comparator
+    ``compare_physical_joint_candidates``. ``legacy_r_first=True`` (or ``always_select_joint_type=False``) reproduces the
+    pre-repair selector as a historical control only (B0)."""
+    c = dict(always_select_joint_type=True)
+    c.update(cfg or {})
+    if legacy_r_first or not c["always_select_joint_type"]:
+        return _legacy_select_physical_joint(
+            motion_evidence=motion_evidence, model_fits=model_fits, common_support=common_support,
+            attachment_evidence=attachment_evidence, predictive_evidence=predictive_evidence,
+            render_evidence=render_evidence, robot_evidence=robot_evidence, cfg=cfg, legacy_r_first=legacy_r_first)
+    ev = dict(motion=motion_evidence, fits=model_fits, support=common_support, assembly=attachment_evidence,
+              predictive=predictive_evidence, robot=robot_evidence or {}, camera=camera_evidence,
+              contact_path=contact_path, render=render_evidence)
+    return compare_physical_joint_candidates(ev, {k: v for k, v in c.items() if k != "always_select_joint_type"})
+
+
+def _tier2_score(a):
+    ch = a["checks"]
+    return sum((ch.get(k, {}).get("verdict") == "PASS") - (ch.get(k, {}).get("verdict") == "FAIL")
+               for k in ("camera_motion", "rigid_kinematics", "kinematic_closure", "assembly_geometry",
+                         "contact_material_path"))
+
+
+def compare_physical_joint_candidates(evidence: dict, cfg=None, _leave_one_camera_out=True) -> PhysicalDecision:
+    """THE joint decision (unified spec section 7): both candidates assessed independently on the same evidence
+    (``selection_admissibility.assess_candidates``), then a deterministic ranking
+
+      Tier 1  a candidate with a decisive independent physical contradiction loses to one without
+      Tier 2  independent positive kinematic / assembly / contact evidence (PASS - FAIL; ABSTAIN counts as neither)
+      Tier 3  held-out RGB-D blocks, only when the R/P predictions are separable
+      Tier 4  3D-force direction (supporting only)
+      Tier 5  both contradicted: fewer contradictions, held-out, camera-consistent motion, then parsimony (prismatic)
+
+    Always returns a working ``revolute`` or ``prismatic``. ``physical_joint_status`` IDENTIFIED_* only when the
+    winner is physically supported AND the alternative is physically rejected; otherwise TYPE_UNOBSERVABLE (low /
+    moderate confidence identification, never the absence of a working joint)."""
+    from .selection_admissibility import DEFAULTS, KINDS, assess_candidates, camera_consensus, camera_vote
+    c = dict(DEFAULTS, **(cfg or {}))
+    cam0 = evidence.get("camera")
+    if cam0 and cam0.get("per_camera") and _leave_one_camera_out:
+        # the bundle stores MEASUREMENTS (per-camera rotation / translation / own nulls); votes and consensus are rules
+        # and are always re-derived with the current code
+        votes = {cid: camera_vote(row, cam0.get("implied_min_rotation_deg"), c)
+                 for cid, row in cam0["per_camera"].items()}
+        evidence = dict(evidence, camera=dict(cam0, votes=votes, consensus=camera_consensus(votes, c)))
+    S = assess_candidates(evidence, c)
+    A, sh = S["candidates"], S["shared"]
+    rs = sh["rotation_status"]
+    mo = evidence["motion"]
+    rot, sa, hinge, null = (mo.get(k, {}) or {} for k in ("rotation", "shared_axis", "hinge", "null"))
+    rob = evidence.get("robot") or {}
+    cons = (evidence.get("support") or {}).get("consistency") or {}
+    cam = evidence.get("camera")
+    pred = evidence.get("predictive") or {}
+    sep, ho = pred.get("separation", {}) or {}, pred.get("heldout", {}) or {}
+    reasons, codes, path = [], [], []
+    hard = {k: [h["code"] for h in A[k]["hard_contradictions"]] for k in KINDS}
+    other = dict(revolute="prismatic", prismatic="revolute")
+    # ------------------------------------------------------------ diagnostics kept (never a reason for no joint)
+    diagnosis = None
+    if not sh["moving"]:
+        diagnosis = "NO_SIGNIFICANT_MOTION"
+        codes.append("NO_MOTION")
+    elif cons.get("inconsistent"):
+        diagnosis = "SUPPORT_INCONSISTENT"
+        codes.append("SUPPORT_INCONSISTENT")
+        reasons += [f"support diagnostic (both candidates still compared): {f}" for f in cons.get("inconsistency_flags", [])]
+    if (rob.get("contact") or {}).get("assumption_failed_segments"):
+        codes.append("CONTACT_MODE_CONTRADICTED")
+        reasons.append("declared contact mode contradicted by every candidate on segments "
+                       f"{rob['contact']['assumption_failed_segments']} (rows excluded from the fit)")
+    if not sh["support_reliable"]:
+        codes.append("UNRELIABLE_MOVING_SUPPORT")
+    cam_axes_ok = all(v.get("axis_vs_pooled_deg") is None or v["axis_vs_pooled_deg"] <= c["max_camera_axis_disagreement_deg"]
+                      for v in (rot.get("per_camera") or {}).values())
+    if not cam_axes_ok:
+        codes.append("CAMERA_AXIS_DISAGREEMENT")
+    if cam is None or (cam.get("consensus") or {}).get("n_reliable", 0) == 0:
+        codes.append("CAMERA_INSUFFICIENT")
+    elif rs["status"] == "POOLED_ONLY":
+        codes.append("CAMERA_INSUFFICIENT")
+    if (rob.get("contact") or {}).get("unverified_scale"):
+        codes.append("UNVERIFIED_PRIOR_SCALE")
+    fsup = sh["force"]["per_candidate"]
+    # ------------------------------------------------------------ ranking
+    tier, basis = None, ""
+    if not sh["moving"]:
+        winner, tier = "prismatic", 5
+        basis = ("FALLBACK_NO_IDENTIFIABLE_MOTION: no significant motion of the moving support (net "
+                 f"{sh['net_translation_m']} m vs null {sh['translation_null_q95_m']} m, rotation {rs['status']}); "
+                 "prismatic is a lower-complexity placeholder, no motion is fabricated")
+        codes.append("FALLBACK_NO_IDENTIFIABLE_MOTION")
+        path.append(dict(tier=0, rule="significant motion", result="none: placeholder prismatic"))
+    elif bool(hard["revolute"]) != bool(hard["prismatic"]):
+        winner = "prismatic" if hard["revolute"] else "revolute"
+        tier = 1
+        basis = (f"TIER 1: {other[winner]} physically contradicted ({', '.join(hard[other[winner]])}); {winner} has no "
+                 "decisive contradiction")
+        path.append(dict(tier=1, rule="decisive independent physical contradiction", result=winner,
+                         contradicted=other[winner], codes=hard[other[winner]]))
+    elif hard["revolute"] and hard["prismatic"]:
+        tier = 5
+        diagnosis = diagnosis or "MODEL_INCONSISTENT"
+        path.append(dict(tier=1, rule="decisive contradiction", result="both candidates contradicted",
+                         revolute=hard["revolute"], prismatic=hard["prismatic"]))
+        nR, nP = len(hard["revolute"]), len(hard["prismatic"])
+        if nR != nP:
+            winner, why = ("revolute" if nR < nP else "prismatic"), f"fewer independent contradictions ({nR} R vs {nP} P)"
+        elif A["revolute"]["checks"]["heldout_rgbd"]["verdict"] == "PASS":
+            winner, why = "revolute", "held-out blocks prefer it with separable predictions"
+        elif A["prismatic"]["checks"]["heldout_rgbd"]["verdict"] == "PASS":
+            winner, why = "prismatic", "held-out blocks prefer it with separable predictions"
+        elif rs["camera_confirmed"]:
+            winner, why = "revolute", "camera-consistent relative rotation"
+        else:
+            winner, why = "prismatic", "parsimony on a true tie (zero rotation is the simpler hypothesis)"
+            codes.append("FALLBACK_NO_IDENTIFIABLE_MOTION")
+        basis = f"TIER 5: both candidates physically contradicted; best-effort working {winner}: {why}"
+        path.append(dict(tier=5, rule="both contradicted", result=winner, why=why))
+    else:
+        sR, sP = _tier2_score(A["revolute"]), _tier2_score(A["prismatic"])
+        path.append(dict(tier=1, rule="decisive contradiction", result="none"))
+        path.append(dict(tier=2, rule="positive kinematic/assembly/contact evidence (PASS - FAIL)", revolute=sR,
+                         prismatic=sP, result=None if sR == sP else ("revolute" if sR > sP else "prismatic")))
+        if sR != sP:
+            winner, tier = ("revolute" if sR > sP else "prismatic"), 2
+            basis = (f"TIER 2: independent positive evidence {winner} {max(sR, sP)} vs {other[winner]} {min(sR, sP)} "
+                     "(" + "; ".join(e["reason"] for e in A[winner]["positive_evidence"]) + ")")
+        else:
+            hv = {k: A[k]["checks"]["heldout_rgbd"]["verdict"] for k in KINDS}
+            path.append(dict(tier=3, rule="held-out RGB-D (separable predictions only)", result=next(
+                (k for k in KINDS if hv[k] == "PASS"), "INDISTINGUISHABLE")))
+            if "PASS" in hv.values():
+                winner, tier = next(k for k in KINDS if hv[k] == "PASS"), 3
+                basis = f"TIER 3: held-out blocks prefer {winner} with separable R/P predictions"
+            elif "SUPPORTS" in fsup.values():
+                winner, tier = next(k for k in KINDS if fsup[k] == "SUPPORTS"), 4
+                basis = f"TIER 4: held-out 3D force direction supports {winner} (supporting evidence only)"
+                path.append(dict(tier=4, rule="3D force direction", result=winner))
+            else:
+                winner, tier = "prismatic", 5
+                path.append(dict(tier=4, rule="3D force direction", result=sh["force"]["status"]))
+                basis = ("TIER 5: no discriminating evidence; deterministic placeholder prismatic (parsimony, never "
+                         "certified)")
+                codes.append("FALLBACK_NO_IDENTIFIABLE_MOTION")
+                path.append(dict(tier=5, rule="parsimony", result="prismatic"))
+    loser = other[winner]
+    # ------------------------------------------------------------ physical status (certification is separate)
+    ch = {k: {n: v["verdict"] for n, v in A[k]["checks"].items()} for k in KINDS}
+    identified = False
+    if tier == 1 and diagnosis is None:
+        if winner == "revolute":
+            identified = (ch["revolute"]["rigid_kinematics"] == "PASS" and
+                          ch["revolute"]["kinematic_closure"] == "PASS" and
+                          ch["revolute"]["assembly_geometry"] != "FAIL" and
+                          bool({"SLIDE_CANNOT_ROTATE", "CAMERA_CONFIRMED_ROTATION"} & set(hard["prismatic"])))
+        else:
+            slider = (ch["prismatic"]["assembly_geometry"] == "PASS" or ch["prismatic"]["contact_material_path"] == "PASS"
+                      or ((rob.get("contact") or {}).get("discrimination") or {}).get("favours") == "prismatic"
+                      or (bool((rob.get("contact") or {}).get("prismatic_consistent_stick")) and
+                          not (rob.get("contact") or {}).get("assumption_failed_segments") and
+                          "UNVERIFIED_PRIOR_SCALE" not in codes)
+                      or (((rob.get("force") or {}).get("mechanical") or {}).get("favours") == "prismatic"))
+            identified = (ch["prismatic"]["rigid_kinematics"] == "PASS" and slider and cam_axes_ok and
+                          ch["prismatic"]["kinematic_closure"] == "PASS" and
+                          "CONTACT_MODE_CONTRADICTED" not in codes and
+                          bool({"ROTATION_EXCLUDED", "ROTATION_EXCLUDED_BY_CAMERAS"} & set(hard["revolute"])))
+    status = f"IDENTIFIED_{winner.upper()}" if identified else "TYPE_UNOBSERVABLE"
+    # ------------------------------------------------------------ leave-one-camera-out sensitivity of the LABEL
+    loo = {}
+    if _leave_one_camera_out and cam and len(cam.get("votes") or {}) > 1:
+        for cid in cam["votes"]:
+            votes = {k: v for k, v in cam["votes"].items() if k != cid}
+            cam2 = dict(cam, votes=votes, consensus=camera_consensus(votes, c))
+            d2 = compare_physical_joint_candidates(dict(evidence, camera=cam2), cfg, _leave_one_camera_out=False)
+            loo[cid] = d2.working_motion_model
+        if any(v != winner for v in loo.values()):
+            codes.append("LOO_CAMERA_SENSITIVE")
+    # ------------------------------------------------------------ confidence and export readiness
+    if identified:
+        cc = (cam or {}).get("consensus") or {}
+        agree = (cc.get("rotation") == "ROTATION") if winner == "revolute" else (cc.get("rotation") == "NO_ROTATION")
+        conf = "HIGH" if (agree and "LOO_CAMERA_SENSITIVE" not in codes) else "MODERATE"
+    elif tier in (1, 2) and diagnosis is None:
+        conf = "MODERATE"
+    else:
+        conf = "LOW"
+    if diagnosis == "SUPPORT_INCONSISTENT" and conf == "HIGH":
+        conf = "MODERATE"
+    if conf == "HIGH" and "LOO_CAMERA_SENSITIVE" in codes:
+        conf = "MODERATE"
+    if rs.get("discounted"):
+        codes.append({"KINEMATICALLY_INCONSISTENT": "CAMERA_ROTATION_KINEMATICALLY_INCONSISTENT",
+                      "TRANSLATION_LIKE": "ROTATION_TRANSLATION_LIKE"}.get(rs["status"], "ROTATION_CLOSURE_UNVERIFIED"))
+        if winner == "revolute":
+            conf = "LOW"                       # a discounted rotation never backs a revolute label
+    kcs = sh.get("kinematic_closure") or {}
+    if all((((kcs.get(k) or {}).get("heldout") or {}).get("verdict") or "ABSTAIN") == "ABSTAIN" for k in KINDS):
+        codes.append("KINEMATIC_CLOSURE_UNRESOLVED")   # no / inadequate closure evidence: never above LOW
+        conf = "LOW"
+    if sh.get("restricted_refit_plausible") and winner == "revolute":
+        codes.append("R_FIT_INVALID_RESTRICTED_REFIT")
+        if conf == "HIGH":
+            conf = "MODERATE"
+    ready = False
+    if identified and winner == "revolute":
+        ready = hinge.get("status") == "OK" and not ({"CAMERA_AXIS_DISAGREEMENT", "UNVERIFIED_PRIOR_SCALE",
+                                                      "CONTACT_MODE_CONTRADICTED", "LOO_CAMERA_SENSITIVE",
+                                                      "R_FIT_INVALID_RESTRICTED_REFIT"} & set(codes)) \
+            and fsup["revolute"] != "OPPOSES"
+        if fsup["revolute"] == "OPPOSES":
+            codes.append("FORCE_DISAGREES")
+    elif identified:
+        ready = not ({"CAMERA_AXIS_DISAGREEMENT", "UNRELIABLE_MOVING_SUPPORT", "CONTACT_MODE_CONTRADICTED",
+                      "LOO_CAMERA_SENSITIVE"} & set(codes))
+    # ------------------------------------------------------------ report
+    for k in KINDS:
+        codes += [h["code"] for h in A[k]["hard_contradictions"] if k == loser or tier == 5]
+    if not identified:
+        codes.append("TYPE_UNOBSERVABLE")
+    codes = list(dict.fromkeys(codes))
+    reasons.insert(0, basis)
+    reasons.append(f"working {winner}, physical status {status}, confidence {conf}"
+                   + (f", underlying diagnosis {diagnosis}" if diagnosis else ""))
+    for k in KINDS:
+        for h in A[k]["hard_contradictions"]:
+            reasons.append(f"{k} contradicted ({h['code']}): {h['reason']}")
+    rejected = {k: [h["code"] for h in A[k]["hard_contradictions"]] for k in KINDS if A[k]["hard_contradictions"]}
+    cf = {loser: (f"rejected: {', '.join(hard[loser])}" if hard[loser] else f"less supported than {winner}: {basis}")}
+    unc = dict(net_rotation_ci95_deg=rot.get("net_rotation_ci95_deg"), rotation_upper_bound_deg=rot.get(
+        "rotation_upper_bound_deg"), null_q95_deg=null.get("net_abs_rotation_q95_deg"),
+        axis_cone95_deg=sa.get("axis_cone95_deg"), hinge_line_sd_m=hinge.get("line_sd_m"))
+    hm = A["revolute"]["measurements"].get("hinge") or {}
+    ev_out = dict(
+        moving_vs_static=dict(n_moving_proposal=sh["n_moving_proposal"], net_translation_m=sh["net_translation_m"],
+                              translation_null_q95_m=sh["translation_null_q95_m"],
+                              rotation_detected=rot.get("rotation_detected"), significant=sh["moving"]),
+        rotation_field=rot, rotation_status=rs,
+        translation_field=dict(net_translation_m=sh["net_translation_m"], null_q95_m=sh["translation_null_q95_m"],
+                               path_length_m=rot.get("path_length_m"), rotation_upper_bound_deg=sh["rotation_upper_bound_deg"],
+                               minimum_detectable_rotation_deg=sh["minimum_detectable_rotation_deg"],
+                               implied_min_hinge_rotation_deg=sh["implied_min_hinge_rotation_deg"],
+                               plausible_hinges_excluded=sh["plausible_hinges_excluded"],
+                               support_noise_ratio=sh["support_noise_ratio"], per_camera_axes_consistent=cam_axes_ok),
+        revolute_vs_prismatic=dict(prediction_separation=sep, heldout_block_preference=ho),
+        hinge_geometry=hinge, assembly_geometry=evidence.get("assembly"),
+        visual_counterfactual=evidence.get("render") or dict(status="NOT_RUN"),
+        tcp_contact=rob.get("contact", dict(status="ABSTAIN", reason="no robot evidence given")),
+        force=rob.get("force", dict(status="ABSTAIN", reason="no robot evidence given")),
+        force_guided=rob.get("force_guided") or dict(status="FORCE_UNAVAILABLE", reason="no 3D-force-guided evidence given"),
+        remote_hinge=dict(d10_to_interface_m=hm.get("fit_d10_to_interface_m"),
+                          object_half_diag_m=hm.get("object_half_diag_m"), ratio_to_object=hm.get("ratio_to_half_diag"),
+                          translation_like=hm.get("translation_like"), interface_reliable=hm.get("interface_reliable"),
+                          restricted_refit=hm.get("restricted_refit"),
+                          rule="no half-diagonal cutoff: a hinge off the observed interface is a hard contradiction "
+                               "unless the cameras' rotations close the measured 3D travel about it (independently "
+                               "supported external pivot) or a restricted refit on the interface closes it"),
+        kinematic_closure=sh.get("kinematic_closure"),
+        contact_path=evidence.get("contact_path"), leave_one_camera_out_working_model=loo)
+    return PhysicalDecision(status, winner, not identified, bool(ready), winner if identified else None, reasons,
+                            ev_out, unc, codes, cf, physical_confidence=conf, decision_basis=basis,
+                            underlying_diagnosis=diagnosis, rejected_candidates=rejected, candidate_evidence=A,
+                            camera_evidence=None if cam is None else dict(consensus=cam.get("consensus"),
+                                                                          votes=cam.get("votes"),
+                                                                          leave_one_camera_out=loo),
+                            decision_path=path)
 
 
 def render_veto_allowed(render: dict, min_blocks=6, min_seeds=2) -> dict:

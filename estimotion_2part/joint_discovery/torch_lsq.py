@@ -17,6 +17,12 @@ Structure (bundle adjustment): an observation row depends on the joint chart, ON
 TRF control flow, trust-radius update, lsmr regularisation term and termination tests are scipy's
 (``trf_no_bounds`` with tr_solver="lsmr", regularize=True; ``solve_trust_region_2d``, ``update_tr_radius`` and
 ``check_termination`` are called directly), so the same ``max_nfev`` budget means the same thing.
+Revolute joint coordinate (``angle_branch``): q is a PHASE. The temporal prior uses the principal increments
+wrap(q[i+1] - q[i]) (``atan2(sin, cos)``, differentiable, no detach), and frames without a visual observation are not
+frozen seeds: ``q_full`` interpolates them inside the objective along the shortest arc between their bracketing
+optimised q (``angle_branch.interpolation_plan``; held outside the observed span), so the objective is invariant under
+q_t += 2 pi n at any observed frame and the optimised prior is the prior of the exported trajectory. Prismatic: plain
+differences and frozen missing frames, unchanged.
 Robust loss: scipy's own residual / Jacobian scaling (``scale_for_robust_loss_function``), so the model Hessian and
 the returned Jacobian blocks are the ones scipy's ``res.jac`` would give. Extra rows (NumPy callables of the joint
 parameters only) get a forward-difference Jacobian with scipy's 2-point step. Device: CUDA when available,
@@ -34,6 +40,7 @@ import torch
 from scipy.optimize._lsq.common import (check_termination, minimize_quadratic_1d,
                                        solve_trust_region_2d, update_tr_radius)
 
+from .angle_branch import wrap_pi_torch
 from .rigid_kinematics import apply_joint
 
 DT = torch.float64
@@ -130,6 +137,7 @@ class VisionRows:
     sigma_px: float
     timestamps: np.ndarray    # [T]
     prior_sigma: float | None  # temporal q-acceleration prior sigma (None = off)
+    interp: dict | None = None  # revolute: angle_branch.interpolation_plan of the non-observed times (None: frozen)
 
 
 class _Problem:
@@ -159,6 +167,15 @@ class _Problem:
         self.sigma_px = float(v.sigma_px)
         self.ts = f(v.timestamps)
         self.prior_sigma = v.prior_sigma
+        self.miss = None
+        if v.kind == "revolute" and v.interp is not None and len(v.interp["miss"]):
+            if np.isin(v.interp["miss"], v.t).any():
+                raise ValueError("an interpolated time carries visual observations (only unobserved frames may be "
+                                 "interpolated: the Schur structure assumes each row depends on its own q only)")
+            if np.isin(v.interp["miss"], v.free_q).any():
+                raise ValueError("an interpolated time is also a free q")
+            self.miss, self.ia, self.ib = i(v.interp["miss"]), i(v.interp["a"]), i(v.interp["b"])
+            self.alpha = f(v.interp["alpha"])
 
     def joint(self, pj):
         a = self.axis0 + pj[0] * self.e1 + pj[1] * self.e2
@@ -167,7 +184,11 @@ class _Problem:
         return a, o
 
     def q_full(self, qf):
-        return self.q0.index_put((self.free,), qf)
+        q = self.q0.index_put((self.free,), qf)
+        if self.miss is not None:
+            qa, qb = q[self.ia], q[self.ib]
+            q = q.index_put((self.miss,), qa + self.alpha * wrap_pi_torch(qb - qa))
+        return q
 
     def obs_rows(self, pj, qf, X):
         """[n,3] whitened (u, v, z) residuals; z = 0 where there is no depth row."""
@@ -189,7 +210,10 @@ class _Problem:
         if self.prior_sigma is None:
             return qf[:0]
         q = self.q_full(qf)
-        v = torch.diff(q) / torch.diff(self.ts)
+        d = torch.diff(q)
+        if self.kind == "revolute":
+            d = wrap_pi_torch(d)          # branch-invariant angular increment (exact for |dq| < pi)
+        v = d / torch.diff(self.ts)
         acc = torch.diff(v) / ((self.ts[2:] - self.ts[:-2]) / 2)
         return acc / self.prior_sigma
 
@@ -201,16 +225,19 @@ class TorchLSQResult:
 
 @deterministic
 def solve(v: VisionRows, X0: np.ndarray, loss: str, f_scale: float, max_nfev: int, extra=None,
-          ftol=1e-8, xtol=1e-8, gtol=1e-8) -> TorchLSQResult:
+          ftol=1e-8, xtol=1e-8, gtol=1e-8, p0=None) -> TorchLSQResult:
     """scipy's unbounded TRF iteration on the Schur-reduced normal equations; returns x in the scipy packing
     [joint chart, free q, anchors], cost / nfev / status / message like ``least_squares`` and the robust-scaled
-    Gauss-Newton blocks at the solution (A [g,g], B [g,K,3], D [K,3,3]) for the marginal covariance."""
+    Gauss-Newton blocks at the solution (A [g,g], B [g,K,3], D [K,3,3]) for the marginal covariance.
+    ``p0``: start of the joint chart (default 0). ``max_nfev=1`` evaluates cost and blocks at the start without a step.
+    ``q_full``: the complete trajectory the objective saw (observed + in-solver interpolated)."""
     dev = device()
     P = _Problem(v, len(X0), dev)
     L = RobustLoss(loss, f_scale)
     nj, nq, K = P.nj, P.nq, P.K
     ng = nj + nq
-    pj = torch.zeros(nj, dtype=DT, device=dev)
+    pj = (torch.zeros(nj, dtype=DT, device=dev) if p0 is None else
+          torch.as_tensor(np.asarray(p0, float), dtype=DT, device=dev).clone())
     qf = P.q0[P.free].clone()
     X = torch.as_tensor(np.asarray(X0, float), dtype=DT, device=dev)
 
@@ -408,12 +435,37 @@ def solve(v: VisionRows, X0: np.ndarray, loss: str, f_scale: float, max_nfev: in
     F = cost
     pj, qf, X = unpack(x)
     A, B, D = lin["A"], lin["B"], lin["D"]
+    q_full = P.q_full(qf).cpu().numpy()
     x = np.concatenate([pj.cpu().numpy(), qf.cpu().numpy(), X.cpu().numpy().ravel()])
-    return TorchLSQResult(x=x, cost=F, nfev=nfev, status=status, message=message, device=str(dev),
+    return TorchLSQResult(x=x, cost=F, nfev=nfev, status=status, message=message, device=str(dev), q_full=q_full,
                           A=A.cpu().numpy(), B=B.cpu().numpy(), D=D.cpu().numpy(), trust_radius_final=Delta,
                           history=history,
                           solver="scipy trf_no_bounds (2-D subspace trust region, x_scale=jac) on torch; exact "
                                  "forward-mode Jacobian; Gauss-Newton step by the anchor Schur complement (not lsmr)")
+
+
+@deterministic
+def objective_terms(v: VisionRows, x: np.ndarray, loss: str, f_scale: float, extra=None) -> dict:
+    """The solver's robust objective at a packed x = [joint chart, free q, anchors], split by row family (the robust
+    loss is a sum over rows, so the parts add up to ``cost``), plus the complete q the objective sees."""
+    dev = device()
+    n_tracks = (len(x) - (4 if v.kind == "revolute" else 2) - len(v.free_q)) // 3
+    P = _Problem(v, n_tracks, dev)
+    L = RobustLoss(loss, f_scale)
+    xt = torch.as_tensor(np.asarray(x, float), dtype=DT, device=dev)
+    nj, ng = P.nj, P.nj + P.nq
+    pj, qf, X = xt[:nj], xt[nj:ng], xt[ng:].reshape(-1, 3)
+    obs = P.obs_rows(pj, qf, X).reshape(-1)
+    pri = P.prior_rows(qf)
+    q = P.q_full(qf)
+    out = dict(cost_vision=L.cost(obs), cost_prior=L.cost(pri) if len(pri) else 0.0, cost_extra=0.0,
+               prior_residuals=pri.cpu().numpy(), q_full=q.cpu().numpy())
+    if extra is not None:
+        a, o = P.joint(pj)
+        e = extra.residuals(v.kind, a.cpu().numpy(), None if o is None else o.cpu().numpy(), q.cpu().numpy())
+        out["cost_extra"] = L.cost(torch.as_tensor(np.nan_to_num(np.asarray(e, float)), dtype=DT, device=dev))
+    out["cost"] = out["cost_vision"] + out["cost_prior"] + out["cost_extra"]
+    return out
 
 
 @deterministic

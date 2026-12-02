@@ -28,6 +28,8 @@ from .model_selection import calibrated_noise, choose_reference_time, fit_joint_
 from .motion_field import (PointTable, chained_intervals, estimate_shared_angular_axis, hinge_from_intervals,
                            rotation_vs_translation_evidence)
 from .physical_selection import select_physical_joint
+from .selection_admissibility import (base_frame_table, camera_motion_evidence, contact_path_evidence, write_bundle,
+                                      write_decision_reports)
 from .rotation_observability import calibrate_rotation_null, rotation_observability_report
 from .support_consistency import candidate_independent_support, consistency_report, per_camera_frame_coverage
 
@@ -67,6 +69,57 @@ def declare_partition(obs, cfg, ref=None):
     return part, acf
 
 
+def _noise_json(noise) -> dict:
+    return {k: v for k, v in vars(noise).items() if isinstance(v, (int, float, bool, str))}
+
+
+def _cand_dict(fit_tr) -> dict:
+    if hasattr(fit_tr, "candidates"):
+        return {k: dict(axis=np.asarray(c.axis_w, float), origin=None if c.origin_w is None else
+                        np.asarray(c.origin_w, float), q=np.asarray(c.q, float)) for k, c in fit_tr.candidates.items()}
+    return dict(fit_tr or {})
+
+
+def physical_evidence(train, tab, support, boundaries, noise, calibs, cfg, assembly, fit_tr, contact_inputs=None,
+                      log=None, *, full_obs=None, heldout_blocks=None, interface_points=None, field_axis=None):
+    """Camera-balanced relative motion (base frame when the support compensated a base nudge), the rigid-motion
+    closure of both frozen candidates (training intervals + held-out blocks, same tracks for every hypothesis) and the
+    per-segment sticking-contact path. Shared by the production v2 stage and the cached rebuild
+    (force_guided_selection). Returns (camera evidence, contact path, closure evidence)."""
+    v2 = cfg.selection_v2
+    tab_c, frame = base_frame_table(tab, train, support["S_core"], support.get("base_compensation"))
+    cands = _cand_dict(fit_tr)
+    fitP = cands.get("prismatic")
+    p_axis = None if fitP is None else np.asarray(fitP["axis"], float)
+    closure = None
+    if full_obs is not None:
+        from .kinematic_closure import kinematic_closure_evidence
+        tab_f, frame_f = base_frame_table(PointTable(full_obs, noise, calibs), full_obs, support["S_core"],
+                                          support.get("base_compensation"))
+        closure = kinematic_closure_evidence(
+            tab_f, support, boundaries, heldout_blocks or [], cands, interface_points=interface_points,
+            field_axis=field_axis, hinge_contradicted=(assembly.get("hinge_fit") or {}).get("verdict") == "CONTRADICTED",
+            seed=cfg.fit.seed, log=log)
+        closure["frame"] = frame_f
+    cam = camera_motion_evidence(tab_c, support, boundaries, noise, calibs, seed=cfg.fit.seed,
+                                 null_patches=v2.null_patches, min_sigma=v2.axis_min_sigma,
+                                 implied_min_rotation_deg=(assembly.get("implied") or {}).get("implied_min_rotation_deg"),
+                                 p_axis=p_axis, cfg=dict(prismatic_margin=v2.prismatic_margin,
+                                                         max_camera_axis_disagreement_deg=v2.max_camera_axis_disagreement_deg,
+                                                         max_support_noise_ratio=v2.max_support_noise_ratio,
+                                                         max_axis_disagreement_deg=v2.max_axis_disagreement_deg),
+                                 log=log, closure=closure)
+    cam["frame"] = frame
+    if contact_inputs:
+        cpath = contact_path_evidence(contact_inputs.get("segments"), contact_inputs.get("p_tcp"),
+                                      contact_inputs.get("candidates") or cands)
+    else:
+        cpath = dict(schema="forceartgs.contact_path_evidence/v1", segments=[], per_candidate={
+            k: dict(status="ABSTAIN", failing_segments=[], passing_segments=[], n_scored_segments=0)
+            for k in ("revolute", "prismatic")}, reason="no TCP / contact segments given")
+    return cam, cpath, closure
+
+
 def robot_evidence_v2(contact=None, calibration=None) -> dict:
     """Gate report only (spec 9.1). Robot terms never alter the visual decision unless every gate passes."""
     if contact is None:
@@ -94,7 +147,8 @@ def robot_evidence_v2(contact=None, calibration=None) -> dict:
 
 def run_selection_v2(obs, calibs, cfg, out_dir, *, scene=None, fit_tr=None, partition=None, acf=None,
                      test_obs=None, robot=None, contact=None, wrench_calibration=None, legacy=None,
-                     source_files=None, log=print, support_override=None, robot_evidence_override=None) -> dict:
+                     source_files=None, log=print, support_override=None, robot_evidence_override=None,
+                     contact_inputs=None) -> dict:
     v2 = cfg.selection_v2
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -156,6 +210,15 @@ def run_selection_v2(obs, calibs, cfg, out_dir, *, scene=None, fit_tr=None, part
     robot_ev = robot_evidence_v2(contact, wrench_calibration) if robot_evidence_override is None else robot_evidence_override
     fits = {k: dict(axis=np.asarray(c.axis_w).tolist(), origin=None if c.origin_w is None else np.asarray(c.origin_w).tolist(),
                     q_span=float(np.nanmax(c.q) - np.nanmin(c.q))) for k, c in fit_tr.candidates.items()}
+    # ------------------------------------------------------------- camera-balanced motion + contact path (evidence bundle)
+    cam_ev, cpath, closure = physical_evidence(
+        train, tab, support, bnd, noise, calibs, cfg, assembly, fit_tr, contact_inputs, log=log, full_obs=obs,
+        heldout_blocks=[b for b, h in zip(partition.blocks, partition.heldout) if h],
+        interface_points=att.get("points"), field_axis=hinge.get("axis") if hinge.get("axis") is not None else shared.get("axis"))
+    write_bundle(out / "physical_evidence", cam_ev, cpath, closure=closure,
+                 inputs=dict(source_files=source_files or {}, config_hash=cfg.config_hash()),
+                 provenance=dict(stage="selection_v2 (production)", noise=_noise_json(noise),
+                                 n_train_times=len(tr_t), boundaries=bnd))
     dec = select_physical_joint(
         motion_evidence=dict(rotation=rot, shared_axis=shared, hinge=hinge, null=null, support_quality=quality),
         model_fits=fits, common_support=dict(counts=support["counts"], consistency=cons),
@@ -163,7 +226,9 @@ def run_selection_v2(obs, calibs, cfg, out_dir, *, scene=None, fit_tr=None, part
         render_evidence=None, robot_evidence=robot_ev,
         cfg=dict(max_support_noise_ratio=v2.max_support_noise_ratio, prismatic_margin=v2.prismatic_margin,
                  max_axis_disagreement_deg=v2.max_axis_disagreement_deg,
-                 max_camera_axis_disagreement_deg=v2.max_camera_axis_disagreement_deg))
+                 max_camera_axis_disagreement_deg=v2.max_camera_axis_disagreement_deg),
+        camera_evidence=cam_ev, contact_path=cpath)
+    write_decision_reports(out / "physical_evidence", dec)
     # ------------------------------------------------------------- outputs (spec 10.3)
     mf = out / "motion_field"
     _write_csv(mf / "per_interval.csv", [iv.to_row() for iv in ivs])
@@ -220,11 +285,17 @@ def run_selection_v2(obs, calibs, cfg, out_dir, *, scene=None, fit_tr=None, part
                dict(status="NOT_RUN", reason="filled by the joint-aware reconstruction stage; needs >= "
                                              f"{v2.render_repeated_seeds} paired seeds"))
     write_json(out / "robot" / "contact_evidence.json", robot_ev)
-    cj = {k: dict(fits[k], q=np.asarray(c.q).tolist(), n_moving_tracks=int(np.nansum(c.moving_probability > 0.5)),
-                  fitted_on="training blocks only") for k, c in fit_tr.candidates.items()}
-    write_json(out / "joint_candidates_v2.json", dict(candidates=cj, frame_map=train.frame_map.to_json()))
+    from .angle_branch import contract as _branch_contract
+    cj = {k: dict(fits[k], q=np.asarray(c.q).tolist(), q_valid=np.asarray(c.q_valid, bool).tolist(),
+                  n_moving_tracks=int(np.nansum(c.moving_probability > 0.5)), fitted_on="training blocks only",
+                  revolute_branch=(c.diagnostics or {}).get("revolute_branch"))
+          for k, c in fit_tr.candidates.items()}
+    write_json(out / "joint_candidates_v2.json", dict(candidates=cj, frame_map=train.frame_map.to_json(),
+                                                      revolute_branch_contract=_branch_contract()))
     np.savez(out / "joint_states_v2.npz", **{f"q_{k}": np.asarray(c.q) for k, c in fit_tr.candidates.items()},
-             q_valid_note=np.array("q at held-out times = training-only interpolation"),
+             **{f"q_valid_{k}": np.asarray(c.q_valid, bool) for k, c in fit_tr.candidates.items()},
+             q_valid_note=np.array("q at held-out times = training-only interpolation (q_valid False there; revolute: "
+                                   "shortest-arc interpolation of one continuous angle)"),
              rgbd_frame_index=train.frame_map.rgbd_frame_index, timestamp_s=train.frame_map.timestamp_s)
     src = dict(source_files=source_files or {}, config_hash=cfg.config_hash())
     src_sha = hashlib.sha256(json.dumps(src, sort_keys=True, default=str).encode()).hexdigest()

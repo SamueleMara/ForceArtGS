@@ -350,7 +350,7 @@ def make_contact_record(sc: SyntheticScene, mode="stick_hard", anchor=None, sigm
     p = p + rng.normal(0, sigma_tcp, p.shape)
     ts = fm.timestamp_s
     v = tcp_velocity(p, ts)
-    vm = body_velocity(sc.gt_kind, sc.gt_axis, sc.gt_origin, joint_rate(sc.gt_q, ts), p)
+    vm = body_velocity(sc.gt_kind, sc.gt_axis, sc.gt_origin, joint_rate(sc.gt_q, ts, sc.gt_kind), p)
     if sc.gt_kind == "revolute":
         R = exp_so3(normalize(sc.gt_axis)[None] * sc.gt_q[:, None])
         nW = np.einsum("tij,j->ti", R, n0)

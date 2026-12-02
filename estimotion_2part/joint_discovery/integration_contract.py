@@ -188,6 +188,13 @@ class JointAuthority:
                 gauge = float((o - np.asarray(self.support_centroid_world, float)) @ np.asarray(self.axis_world))
                 if abs(gauge) > 1e-6:
                     raise AuthorityError(f"hinge-point gauge violated: (o-a).u = {gauge:.3g}")
+            # one continuous angle (angle_branch): consecutive valid samples never differ by more than pi; a larger step
+            # is either a 2 pi branch error or an unresolvable winding -- dynamics must never differentiate it
+            from .angle_branch import max_step_violation
+            step = max_step_violation(q, self.q_valid)
+            if step > np.pi:
+                raise AuthorityError(f"REVOLUTE_BRANCH_DISCONTINUITY: consecutive valid q differ by {step:.4f} rad > pi "
+                                     "(not one continuous angle; lift it with angle_branch before writing)")
         if self.joint_type == "prismatic" and self.origin_world is not None:
             raise AuthorityError("prismatic authority must carry origin_world = None")
         if self.q_sigma is not None and len(self.q_sigma) != T:
@@ -205,6 +212,17 @@ class JointAuthority:
         if np.abs(self.transform(self.reference_time_index) - np.eye(4)).max() > 1e-12:
             raise AuthorityError("A(t_ref) must be the identity")
         return self
+
+    def revolute_branch(self) -> dict:
+        """Branch provenance (``derived_from['revolute_branch']``); {} for prismatic / static / legacy authorities."""
+        return dict((self.derived_from or {}).get("revolute_branch") or {})
+
+    def winding_certified(self) -> bool:
+        """True when q(t) may feed velocities / dynamics: prismatic / static, or a revolute trajectory whose winding
+        is grounded (no AMBIGUOUS_WINDING gap, accepted branch). Legacy revolute authorities without provenance: False."""
+        if self.joint_type != "revolute":
+            return True
+        return bool(self.revolute_branch().get("winding_certified", False))
 
     def to_json(self) -> dict:
         return dict(
@@ -287,6 +305,22 @@ class JointAuthority:
         return a
 
 
+def require_dynamics_ready(a: JointAuthority, where: str = "") -> str:
+    """Gate of every velocity / dynamics consumer (G9 adapter, rest-to-rest). ``validate`` already guarantees one
+    continuous revolute angle; a trajectory whose winding the lift could NOT ground (AMBIGUOUS_WINDING,
+    PARENT_BRANCH_CONFLICT, refinement failure) is refused here. Returns the branch status used."""
+    if a.joint_type != "revolute":
+        return "NOT_REVOLUTE"
+    rb = a.revolute_branch()
+    if not rb:
+        return "LEGACY_NO_BRANCH_PROVENANCE (continuity checked by validate)"
+    if not rb.get("winding_certified", False):
+        raise AuthorityError(f"{where}: revolute q(t) winding not certified ({rb.get('winding')}, "
+                             f"{len(rb.get('ambiguous_gaps') or [])} ambiguous gap(s)): withheld from velocity / "
+                             "dynamics estimation (the render pose stays usable)")
+    return str(rb.get("winding"))
+
+
 def regauge(a: JointAuthority, new_ref: int) -> JointAuthority:
     """Same physical motion with the canonical frame moved to W at ``new_ref`` (exact for 1-DoF joints:
     R(q_s) R(q_r)^-1 = R(q_s - q_r) about the same line; translations subtract)."""
@@ -358,6 +392,9 @@ def authority_from_discovery(run_dir, kind: str, scene_root, cameras, *, decisio
         raise AuthorityError(f"discovery q has no exact reference time (min |q| = {abs(q[disc_ref]):.3g})")
     q = q.copy()
     q[disc_ref] = 0.0
+    branch = None
+    if kind == "revolute":
+        q, branch = _revolute_branch_for_authority(q, q_valid, fm.timestamp_s, disc_ref, c.get("diagnostics") or {})
     a = JointAuthority(joint_type=kind, axis_world=axis, origin_world=origin, q=q, q_valid=q_valid,
                        reference_time_index=disc_ref,
                        rgbd_frame_index=rgbd, source_frame_index=fm.source_frame_index, timestamp_s=fm.timestamp_s,
@@ -366,9 +403,14 @@ def authority_from_discovery(run_dir, kind: str, scene_root, cameras, *, decisio
                        support_centroid_world=centroid, source_hashes=hashes,
                        derived_from=dict(discovery_run=str(run), candidate=kind, scene=str(scene_root),
                                          calibration_audit=audit, discovery_decision=cands.get("decision")))
+    if branch is not None:
+        a.derived_from["revolute_branch"] = branch
     a.derived_from["discovery_reference_time_index"] = disc_ref
     if kind != "static":
         a = regauge(a.validate(), reference_time_index)
+    if branch is not None:
+        branch["reference_gauge"] = dict(index=int(reference_time_index), value=0.0,
+                                         discovery_reference_index=int(disc_ref))
     return a.validate()
 
 
@@ -400,3 +442,31 @@ def frame_alignment(C_ref: np.ndarray, C_other: np.ndarray, tol_rot=1e-5, tol_t=
     if err > max(tol_rot, tol_t):
         raise AuthorityError(f"camera sets are not related by one rigid transform (max deviation {err:.2e})")
     return N
+
+
+def _revolute_branch_for_authority(q, q_valid, timestamps, ref, cand_diag) -> tuple:
+    """One continuous angle for the authority + its provenance. A fit made under the branch contract is already lifted
+    (its provenance is carried over); a HISTORICAL fit is lifted here into a NEW authority content (new authority id,
+    so every downstream cache keyed on it is invalidated; the saved run is never modified)."""
+    from . import angle_branch as ab
+    fit = dict(cand_diag.get("revolute_branch") or {})
+    lift = ab.revolute_lift(q, np.asarray(q_valid, bool), timestamps, ref)
+    q_new = np.asarray(q, float).copy()
+    obs = lift.anchors
+    q_new[obs] = lift.q[obs]
+    if (~obs).any():                                   # unobserved frames: shortest arc between lifted neighbours
+        q_new = ab.apply_plan(np.where(obs, q_new, 0.0), ab.interpolation_plan(obs, timestamps), "revolute")
+    q_new[ref] = 0.0
+    corr = ab.branch_diagnostics(q, q_new, obs, timestamps, ref)
+    historical = not fit
+    certified = (lift.status == "CONTINUOUS" and (historical or bool(fit.get("winding_certified", False))))
+    out = dict(algorithm=ab.ALGORITHM_VERSION, contract_sha256=ab.contract_sha256(),
+               source="HISTORICAL_FIT_LIFTED_AT_AUTHORITY" if historical else "FIT_UNDER_BRANCH_CONTRACT",
+               fit_contract_sha256=fit.get("contract_sha256"), fit_status=fit.get("status"),
+               fit_winding=fit.get("winding"),
+               fit_objective_parity=(fit.get("objective_parity") or {}).get("abs_cost_difference"),
+               winding=lift.status, winding_certified=bool(certified),
+               n_samples_corrected_here=corr["n_samples_corrected"], integer_turns_here=corr["integer_turns"],
+               max_abs_step_rad=corr["max_abs_lifted_step_rad"], max_abs_step_before_rad=corr["max_abs_raw_step_rad"],
+               ambiguous_gaps=lift.diagnostics["ambiguous_gaps"], reference_gauge=dict(index=int(ref), value=0.0))
+    return q_new, out

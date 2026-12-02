@@ -156,9 +156,28 @@ def run_inputs(run: Path) -> dict:
     import hashlib
     f = Path(run) / "selection.json"
     sel = json.loads(f.read_text()) if f.is_file() else {}
-    return dict(decision={k: sel.get(k) for k in DECISION_KEYS},
-                joint_files={j: hashlib.sha256((Path(run) / j).read_bytes()).hexdigest()
-                             for j in JOINT_FILES if (Path(run) / j).is_file()})
+    out = dict(decision={k: sel.get(k) for k in DECISION_KEYS},
+               joint_files={j: hashlib.sha256((Path(run) / j).read_bytes()).hexdigest()
+                            for j in JOINT_FILES if (Path(run) / j).is_file()})
+    if sel.get("working_motion_model") == "revolute":
+        # steps 2-3 differentiate the revolute q(t): a change of its branch contract (angle_branch) makes them stale
+        from estimotion_2part.joint_discovery.angle_branch import contract_sha256
+        out["revolute_branch_contract"] = contract_sha256()
+    return out
+
+
+CONSUMED_DECISION_KEYS = ("status", "selected", "working_motion_model", "physics_joint_export_ready")
+
+
+def same_inputs(rec, now) -> bool:
+    """Steps 2-3 consume the joint TYPE / status / export readiness and the joint files -- not the diagnostic
+    failure-code list (a selector that only re-words or adds diagnostic codes must not re-run hours of fitting)."""
+    if not rec or not now:
+        return False
+    a, b = rec.get("decision") or {}, now.get("decision") or {}
+    return (all(a.get(k) == b.get(k) for k in CONSUMED_DECISION_KEYS)
+            and rec.get("joint_files") == now.get("joint_files")
+            and rec.get("revolute_branch_contract") == now.get("revolute_branch_contract"))
 
 
 def _inputs_path(out: Path, sc: str) -> Path:
@@ -218,7 +237,10 @@ def scene(out: Path, sc: str, args) -> dict:
     row["run"] = str(run) if run else None
     if run and (run / "selection.json").is_file():
         s = json.loads((run / "selection.json").read_text())
-        row["selection"] = f"{s.get('status')}/{s.get('selected') or s.get('working_motion_model')}"
+        wk = s.get("working_motion_model") or s.get("selected")
+        row["selection"] = (f"{wk} ({s.get('status')}, {s.get('physical_confidence')} confidence)"
+                            if s.get("physical_confidence") else f"{s.get('status')}/{wk}")
+        row["decision_basis"] = s.get("decision_basis")
     if run is None or rc != 0:
         row["step"] = row.get("step") or (f"reconstruction exit {rc}" + ("" if run else " (no run dir)"))
         log(out, f"{sc} [1/4] {row['step']}: later steps attempted only if a run exists")
@@ -229,7 +251,7 @@ def scene(out: Path, sc: str, args) -> dict:
     sel = run / "selection.json"
     inp = run_inputs(run)
     r2 = recorded(out, sc).get("step2") or {}
-    done = [Path(r2["result"])] if r2.get("inputs") == inp and Path(r2.get("result", "")).is_file() else []
+    done = [Path(r2["result"])] if same_inputs(r2.get("inputs"), inp) and Path(r2.get("result", "")).is_file() else []
     if not done:
         for f in (ext / sc).glob("obs_cam_*.npz"):
             if not npz_ok(f):                                     # killed mid-write (suspend): redo that camera
@@ -253,7 +275,7 @@ def scene(out: Path, sc: str, args) -> dict:
         log(out, f"{sc} [3/4] earlier result has G10 fits that died on a code error: recomputed "
                  f"({next(iter(stale_bug.values()))[:120]})")
     r3 = recorded(out, sc).get("step3") or {}
-    same = (r3.get("inputs") == inp and r3.get("result") == str(d)
+    same = (same_inputs(r3.get("inputs"), inp) and r3.get("result") == str(d)
             and r3.get("authority") == (str(done[-1]) if done else None))
     if st is None or st.get("status") != "COMPARED" or stale_bug or not same:
         log(out, f"{sc} [3/4] rest-to-rest parameter estimation")
@@ -316,7 +338,8 @@ def summary(out: Path, rows=None) -> None:
          f"{time.strftime('%F %T')}. M = inertia about the joint axis [kg m^2] (revolute) or moving mass [kg] "
          "(prismatic); c = viscous joint damping; Td = Coulomb friction effort (N m / N; static = sliding level, the "
          "joint sticks while |Q| <= Td; '-' = two-term model). FIT_TO_DEMONSTRATION, not a validated physical twin.", "",
-         "| scene | selection | joint | M | c | Td | best method | PhysX rmse/sigma | G10 fits | asset | URDF |",
+         "| scene | joint selection (working type, physical status, confidence) | joint | M | c | Td | best method | "
+         "PhysX rmse/sigma | G10 fits | asset | URDF |",
          "|" + "---|" * 11]
     for r in rows:
         f = lambda k, fmt="{:.4g}": fmt.format(r[k]) if isinstance(r.get(k), (int, float)) else (r.get(k) or "-")

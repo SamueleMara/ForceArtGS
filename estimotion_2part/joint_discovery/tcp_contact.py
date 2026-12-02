@@ -57,7 +57,12 @@ def tcp_velocity(p, timestamps):
     return v
 
 
-def joint_rate(q, timestamps):
+def joint_rate(q, timestamps, kind=None):
+    """dq/dt (3-point, non-uniform). Revolute: circular increments (``angle_branch.angular_rate``), so a sample on
+    another 2 pi branch cannot create a +-2 pi / dt impulse; prismatic / unknown kind: plain differences."""
+    if kind == "revolute":
+        from .angle_branch import angular_rate
+        return angular_rate(q, timestamps)
     return tcp_velocity(np.asarray(q, float)[:, None], timestamps)[:, 0]
 
 
@@ -122,7 +127,7 @@ def load_robot_contact_record(scene_root, frame_map, T_WB=None, tcp_npz=None, co
 def contact_kinematics(cand, rec: ContactRecord) -> dict:
     """Canonical contact path, material velocity at the TCP, slip, per time (both hypotheses)."""
     q = np.asarray(cand.q, float)
-    qd = joint_rate(q, rec.timestamp_s)
+    qd = joint_rate(q, rec.timestamp_s, cand.kind)
     x0 = canonical_contact_point(cand.kind, cand.axis_w, cand.origin_w, q, rec.p_tcp_w)
     v_m = body_velocity(cand.kind, cand.axis_w, cand.origin_w, qd, rec.p_tcp_w)
     s = relative_slip(cand.kind, cand.axis_w, cand.origin_w, qd, rec.p_tcp_w, rec.v_tcp_w)

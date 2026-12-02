@@ -132,6 +132,23 @@ def evaluate(A, a, o, frames):
                     p90_m=float(np.percentile(r, 90)) if len(r) else None, n=int(len(r)))
 
 
+def continuous_angle(qs, t) -> tuple[np.ndarray, str]:
+    """Per-frame hinge angles are principal values (-pi, pi] relative to frame 0; an opening past 180 deg would jump by
+    2 pi. Lift them onto ONE continuous branch (``angle_branch.revolute_lift``, gauge q(frame 0) = 0) before they are
+    used as a trajectory. Returns (q, branch status); frames without an angle stay NaN."""
+    from estimotion_2part.joint_discovery.angle_branch import revolute_lift
+    q = np.asarray(qs, float).copy()
+    q[0] = 0.0
+    ok = np.isfinite(q)
+    t = np.asarray(t, float)
+    if len(t) != len(q) or np.any(np.diff(t) <= 0):
+        t = np.arange(len(q), dtype=float)
+    L = revolute_lift(np.where(ok, q, 0.0), ok, t, 0)
+    out = np.where(ok, L.q, np.nan)
+    out[0] = qs[0]
+    return out, L.status
+
+
 def hypotheses(obs_dir, accepted_axis, accepted_origin) -> dict:
     A, info = load_moving_tracks(obs_dir)
     if A.shape[0] < 10:
@@ -160,6 +177,7 @@ def hypotheses(obs_dir, accepted_axis, accepted_origin) -> dict:
     for name, a0, free in (("accepted_axis_fixed", a_acc, False), ("free_axis_refit", a_acc, True),
                            ("vertical_hinge", vz, False)):
         a, o, qs = fit_hinge(A, allf, a0, accepted_origin, free)
+        q_cont, q_branch = continuous_angle(qs, info.get("fm_source", np.arange(T)))
         _, tr = evaluate(A, a, o, allf)
         held = []
         for tr_f, te_f in (halves, halves[::-1]):
@@ -168,7 +186,8 @@ def hypotheses(obs_dir, accepted_axis, accepted_origin) -> dict:
             held.append(ev)
         out["hypotheses"][name] = dict(axis_B=a.tolist(), origin_B=o.tolist(),
                                        tilt_from_vertical_deg=float(math.degrees(math.acos(min(1, abs(a[2]))))),
-                                       q_rgbd_frames=[None if not np.isfinite(x) else float(x) for x in qs],
+                                       q_rgbd_frames=[None if not np.isfinite(x) else float(x) for x in q_cont],
+                                       q_branch_status=q_branch,
                                        train_residual=tr, heldout_residual=held,
                                        heldout_rms_mean_m=float(np.mean([h["rms_m"] for h in held])),
                                        axis_free=free)

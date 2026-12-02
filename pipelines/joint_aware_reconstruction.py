@@ -200,6 +200,14 @@ def st_audit(r: Run):
     r.set("audit", "PASSED", **info)
 
 
+def _supersede(path: Path, why: str) -> Path:
+    """Move a COMPLETE but stale output (built on a q(t) that changed) aside -- never deleted -- so it is rebuilt."""
+    dst = path.with_name(f"{path.name}.superseded_{time.strftime('%Y%m%d_%H%M%S')}")
+    path.rename(dst)
+    log(f"   {why}: moved {path.name} aside -> {dst.name}")
+    return dst
+
+
 def _set_aside(path: Path, why: str) -> Path:
     """Move an INCOMPLETE stage output (left by a killed / suspended run) aside -- never deleted -- so the stage can
     be redone. Returns the new location."""
@@ -219,6 +227,16 @@ def _npz_ok(p: Path) -> bool:
         return False
 
 
+def _branch_contract_current(path) -> bool:
+    """True when a fit output records the CURRENT revolute q(t) branch contract (angle_branch.contract_sha256)."""
+    from estimotion_2part.joint_discovery.angle_branch import contract_sha256
+    try:
+        d = json.loads(Path(path).read_text())
+    except Exception:
+        return False
+    return ((d.get("revolute_branch_contract") or {}).get("sha256") == contract_sha256())
+
+
 def st_discover(r: Run):
     a = r.args
     d = r.root / "discovery"
@@ -227,7 +245,11 @@ def st_discover(r: Run):
         for f in ("joint_candidates.json", "joint_states.npz", "model_selection.json", "part_support/track_support.npz"):
             if not (run / f).is_file():
                 raise StageError(f"discovery run lacks {f}: {run}")
+        if not _branch_contract_current(run / "joint_candidates.json"):
+            log(f"discover: reused run {run} predates the revolute branch contract: its revolute q is lifted at the "
+                "authority (HISTORICAL_FIT_LIFTED_AT_AUTHORITY); refit it for a contract-consistent covariance / prior")
         r.m["discovery"] = dict(run=str(run), reused=True,
+                                branch_contract_current=_branch_contract_current(run / "joint_candidates.json"),
                                 hashes={f: sha256_file(run / f) for f in ("joint_candidates.json", "joint_states.npz")},
                                 observations=[str(p) for p in a.observations or []])
     else:
@@ -248,6 +270,9 @@ def st_discover(r: Run):
                                "--output", f], d / "discover.log", r.env, a.dry_run)
             obs.append(f)
         run = d / "fit"
+        if (run / "joint_candidates.json").is_file() and not _branch_contract_current(run / "joint_candidates.json"):
+            # fitted before the current revolute q(t) branch contract: its q / covariance / prior are stale
+            _set_aside(run, "discovery fit (revolute branch contract changed)")
         if not (run / "joint_candidates.json").is_file():
             if run.exists() and any(run.iterdir()):
                 _set_aside(run, "discovery fit")
@@ -281,6 +306,9 @@ def st_multimodal_refine(r: Run):
         raise StageError("the multimodal frontend requires --selection v2")
     out = _mm_dir(r)
     acc = out / "accepted" / "joint_selection_v2.json"
+    stamp = out / "revolute_branch_contract.json"
+    if acc.is_file() and not _branch_contract_current(stamp):
+        _set_aside(out, "multimodal frontend (revolute branch contract changed)")
     if not acc.is_file():
         if out.exists() and any(out.iterdir()):
             _set_aside(out, "multimodal frontend")
@@ -299,6 +327,9 @@ def st_multimodal_refine(r: Run):
         env = dict(r.env)
         env.pop("FORCEARTGS_JOINT_AWARE_TRIPWIRE", None)
         run_cmd(cmd, r.root / "logs" / "multimodal_refine.log", env, r.args.dry_run)
+        if acc.is_file():
+            from estimotion_2part.joint_discovery.angle_branch import contract as _branch_contract
+            stamp.write_text(json.dumps(dict(revolute_branch_contract=_branch_contract()), indent=1))
     if r.args.dry_run:
         r.set("multimodal_refine", "DRY_RUN")
         return
@@ -346,7 +377,9 @@ def st_select(r: Run):
     sel = json.loads(sel_path.read_text())
     keep = ("physical_joint_status", "working_motion_model", "working_model_is_approximation",
             "physics_joint_export_ready", "selected_candidate", "failure_codes", "reasons", "counterfactual")
-    r.m["selection_v2"] = dict({k: sel[k] for k in keep}, path=str(sel_path), sha256=sha256_file(sel_path))
+    r.m["selection_v2"] = dict({k: sel[k] for k in keep}, path=str(sel_path), sha256=sha256_file(sel_path),
+                               **{k: sel.get(k) for k in ("physical_confidence", "decision_basis",
+                                                          "underlying_diagnosis", "rejected_candidates")})
     r.set("select", sel["physical_joint_status"], **{k: sel[k] for k in keep[:6]})
 
 
@@ -354,20 +387,19 @@ def force_guided_selection(r: Run) -> Path:
     """Repaired candidate-wise selection + 3D-force direction evidence on the CACHED multimodal evidence (no track
     recomputation, no torque, no dynamics): append-only <job>/joint_selection_force_guided/vNNN; a version with
     identical inputs is reused. Returns the selection json to use (force FORCE_UNAVAILABLE without a robot archive)."""
-    from estimotion_2part.joint_discovery.force_guided_selection import _sha, run as fg_run
+    from estimotion_2part.joint_discovery.force_guided_selection import cache_key, run as fg_run
     acc = Path(r.m["multimodal"]["accepted_dir"])
     arc = r.m["discovery"].get("robot_archive") or r.args.robot_archive
-    v2 = acc / "selection"
-    want = dict(tracks_observations=_sha(acc / "tracks_observations.npz"),
-                joint_candidates_v2=_sha(v2 / "joint_candidates_v2.json"), joint_states_v2=_sha(v2 / "joint_states_v2.npz"),
-                joint_selection_v2=_sha(v2 / "joint_selection_v2.json"),
-                block_partition=_sha(v2 / "model_comparison" / "block_partition.json"),
-                robot_archive=_sha(arc) if arc else None)
+    # cache key = exact inputs + selector SOURCE CODE hash + resolved config hash: an edited selector, config or input
+    # never reuses an older decision (versions written before the code/config hash are stale by construction)
+    want = cache_key(acc, arc if arc else None)
     root = r.root / "joint_selection_force_guided"
     for v in sorted(root.glob("v[0-9][0-9][0-9]"), reverse=True):
         if (v / "selection_force_guided.json").is_file() and json.loads((v / "source_hashes.json").read_text()) == want:
-            log(f"   force-guided selection: reusing {v.name} (identical inputs)")
+            log(f"   force-guided selection: reusing {v.name} (identical inputs, selector code and config)")
             return v / "selection_force_guided.json"
+        if (v / "source_hashes.json").is_file():
+            log(f"   force-guided selection: {v.name} is stale (inputs / selector code / config changed)")
     root.mkdir(parents=True, exist_ok=True)
     out = root / f"v{len(list(root.glob('v[0-9][0-9][0-9]'))):03d}"
     st = fg_run(r.scene, acc, out, robot_archive=arc, log=log)
@@ -416,6 +448,10 @@ def st_authority(r: Run):
         else:
             plan = {k: "candidate" for k in BRANCHES}                 # MODEL_INCONSISTENT diagnostics
     made = {}
+    wk_sel = (v2 or {}).get("working_motion_model")
+    if v2 is not None and not decl and getattr(r.args, "working_branch_only", False) and set(plan) != {wk_sel}:
+        raise StageError(f"selected working type {wk_sel} but the authority plan is {sorted(plan)} (never mix a "
+                         "label with another candidate's geometry)")
     for kind, status in plan.items():
         try:
             auth = authority_from_discovery(run, kind, r.scene, r.args.cameras, decision_status=status,
@@ -423,6 +459,8 @@ def st_authority(r: Run):
         except AuthorityError as e:
             made[kind] = f"NOT_EVALUATED: {e}"
             continue
+        if auth.joint_type != kind:
+            raise StageError(f"authority for the {kind} branch carries joint_type {auth.joint_type} (candidate mix-up)")
         adir = r.branch(kind) / "joint_authority" / "v000"
         if (adir / "authority.json").is_file():
             old_a = JointAuthority.load(adir)
@@ -430,14 +468,26 @@ def st_authority(r: Run):
                     np.array_equal(old_a.q, auth.q) and
                     ((old_a.origin_world is None) == (auth.origin_world is None)) and
                     (old_a.origin_world is None or np.array_equal(old_a.origin_world, auth.origin_world)))
-            if same and old_a.decision_status != status:
-                # identical geometry / q: keep the authority the reconstruction was built on; only the label moved
+            if same and (old_a.decision_status != status or old_a.authority_id() != auth.authority_id()):
+                # identical geometry / q: keep the authority the reconstruction was built on; only the label or the
+                # provenance (e.g. the revolute branch block of a lift that changed nothing) moved -- recorded
                 r.m.setdefault("authority_label_changes", {})[kind] = dict(
-                    written_as=old_a.decision_status, selection_now=status, time=time.strftime("%F %T"))
+                    written_as=old_a.decision_status, selection_now=status, time=time.strftime("%F %T"),
+                    provenance_only=old_a.decision_status == status)
                 made[kind] = old_a.authority_id()
                 log(f"authority {kind}: kept {made[kind][:12]} (written as {old_a.decision_status}; selection now "
-                    f"{status}, recorded)")
+                    f"{status}; identical joint and q, recorded)")
                 continue
+            if not same:
+                # a different joint / q than the one the branch was built on (e.g. a discovery refit under a new
+                # revolute branch contract): everything in that branch derives from the old q -> supersede it
+                # (moved, never deleted) and rebuild
+                old_rb = old_a.revolute_branch().get("contract_sha256")
+                moved = _supersede(r.branch(kind), f"{kind} branch: authority changed (old {old_a.authority_id()[:12]}, "
+                                                   f"branch contract {str(old_rb)[:12]} -> "
+                                                   f"{str(auth.revolute_branch().get('contract_sha256'))[:12]})")
+                r.m.setdefault("superseded_branches", {})[kind] = dict(moved_to=str(moved), time=time.strftime("%F %T"),
+                                                                       old_authority_id=old_a.authority_id())
         aid = auth.write(adir)
         made[kind] = aid
         log(f"authority {kind}: {aid[:12]} span {np.ptp(auth.q):.4f} {auth.q_units} status {status}")
@@ -855,6 +905,8 @@ def _compare_v2(r: Run):
                working_model_is_approximation=v2["working_model_is_approximation"],
                physics_joint_export_ready=v2["physics_joint_export_ready"], reasons=v2["reasons"],
                failure_codes=list(v2["failure_codes"]), render_evidence=render, render_veto=veto,
+               physical_confidence=v2.get("physical_confidence"), decision_basis=v2.get("decision_basis"),
+               underlying_diagnosis=v2.get("underlying_diagnosis"), rejected_candidates=v2.get("rejected_candidates"),
                selection_v2=r.m["selection_v2"]["path"], selection_v2_sha256=r.m["selection_v2"]["sha256"],
                discovery_decision_legacy=r.m.get("discovery_decision"),
                multimodal=None if not r.m.get("multimodal") else dict(

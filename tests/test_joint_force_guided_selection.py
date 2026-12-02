@@ -167,7 +167,14 @@ def test_T14_T18_T19_real_dog_audit_append_only_with_force_unavailable_fallback(
     before = hashlib.sha256(src.read_bytes()).hexdigest()
     st = FG.run(REAL / "final_robot_dog_episode_000000", acc, tmp_path / "x", robot_archive=DOG / "discovery/robot_archive.npz",
                 log=lambda *x: None)
+    # rigid-motion closure: each camera's 43 / 38 deg rotation about the fitted hinge (2.29 m off the interface)
+    # mis-predicts the measured 5-7 cm travel -> INCONSISTENT_ROTATION, discounted; the hinge's assembly miss stays a
+    # hard contradiction -> working prismatic, never certified
     assert st["B0"] == "MODEL_INCONSISTENT/none" and st["B3"] == "TYPE_UNOBSERVABLE/prismatic"
+    b3 = json.loads((tmp_path / "x" / "selection_force_guided.json").read_text())
+    assert "HINGE_ASSEMBLY_CONTRADICTED" in b3["rejected_candidates"]["revolute"]
+    assert not b3["rejected_candidates"].get("prismatic")
+    assert set(b3["camera_evidence"]["consensus"]["inconsistent_rotation"]) == {"cam_001", "cam_002"}
     assert st["force_evidence_status"] == FG.NONDISC and st["export_ready"] is False
     for f in ("force_vs_ee.csv", "force_vs_candidate_motion.csv", "selection_baseline.json",
               "selection_corrected_visual.json", "selection_force_guided.json", "selection_diff.json", "summary.md"):

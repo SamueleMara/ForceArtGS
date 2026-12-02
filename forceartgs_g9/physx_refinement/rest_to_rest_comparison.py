@@ -400,6 +400,11 @@ def load_extended_authority(authority_dir, accepted):
     axis, hinge point) and it descends from it: the joint stays frozen, only q gets more frames."""
     from estimotion_2part.joint_discovery.integration_contract import JointAuthority
     ext = JointAuthority.load(authority_dir)
+    from estimotion_2part.joint_discovery.integration_contract import AuthorityError, require_dynamics_ready
+    try:
+        require_dynamics_ready(ext, str(authority_dir))
+    except AuthorityError as e:
+        raise R2RConfigError(str(e)) from e
     same = (ext.joint_type == accepted.joint_type and np.array_equal(ext.axis_world, accepted.axis_world) and
             ((ext.origin_world is None and accepted.origin_world is None) or
              (ext.origin_world is not None and accepted.origin_world is not None and
